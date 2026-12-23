@@ -1,0 +1,715 @@
+<!doctype html>
+<html lang="zh-Hant">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>推薦清單 · SlskAgent</title>
+    <style>
+      * {
+        box-sizing: border-box;
+      }
+      body {
+        margin: 0;
+        background: #f5f7f9;
+        color: #182b3b;
+        font:
+          15px/1.6 system-ui,
+          "Microsoft JhengHei",
+          sans-serif;
+      }
+      [hidden] {
+        display: none !important;
+      }
+      button,
+      input {
+        font: inherit;
+      }
+      button {
+        background: #096b60;
+        border: 1px solid transparent;
+        border-radius: 9px;
+        padding: 9px 17px;
+        color: white;
+        cursor: pointer;
+        font-weight: 600;
+      }
+      button:hover {
+        filter: brightness(0.93);
+      }
+      button:disabled {
+        opacity: 0.45;
+        cursor: default;
+      }
+      button.alt {
+        background: white;
+        color: #33485b;
+        border-color: #d6dfe4;
+      }
+      header {
+        background: #122b39;
+        color: white;
+      }
+      .wrap {
+        max-width: 1060px;
+        padding: 0 24px;
+        margin: auto;
+      }
+      .bar,
+      .row,
+      .end,
+      .brand {
+        display: flex;
+        align-items: center;
+        gap: 12px;
+      }
+      .bar {
+        height: 68px;
+        justify-content: space-between;
+      }
+      .brand {
+        font-size: 20px;
+        letter-spacing: -0.5px;
+        font-weight: 700;
+      }
+      .mark {
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        gap: 3px;
+        width: 34px;
+        height: 34px;
+        border-radius: 10px;
+        background: #8bedcf;
+      }
+      .mark i {
+        width: 3px;
+        background: #123644;
+        border-radius: 8px;
+      }
+      #signout {
+        background: transparent;
+        color: #d4e5eb;
+        font-size: 14px;
+        padding: 6px 10px;
+      }
+      h1 {
+        font-size: 30px;
+        letter-spacing: -1px;
+        margin: 0 0 5px;
+      }
+      h2 {
+        margin: 0 0 12px;
+        font-size: 23px;
+      }
+      p {
+        margin: 0 0 14px;
+      }
+      small,
+      .muted {
+        font-size: 14px;
+        color: #586d7a;
+      }
+      #auth,
+      dialog {
+        background: white;
+        padding: 32px;
+        border: 1px solid #dae3e6;
+        border-radius: 18px;
+        box-shadow: 0 10px 35px #1f36400a;
+        width: min(450px, 95%);
+      }
+      #auth {
+        margin: 11vh auto;
+      }
+      #auth button,
+      #key {
+        display: block;
+        width: 100%;
+      }
+      #key {
+        margin: 8px 0 18px;
+        padding: 12px;
+        border-radius: 9px;
+        border: 1px solid #bacbd2;
+      }
+      #board {
+        padding-top: 34px;
+        padding-bottom: 100px;
+      }
+      .end {
+        justify-content: space-between;
+        flex-wrap: wrap;
+      }
+      #mode {
+        background: #fff0ce;
+        color: #844f03;
+        border-radius: 7px;
+        padding: 5px 10px;
+        font-size: 13px;
+      }
+      nav {
+        display: flex;
+        gap: 22px;
+        border-bottom: 1px solid #d3dde2;
+        margin: 18px 0;
+      }
+      nav button {
+        border-radius: 0;
+        border-bottom: 3px solid transparent;
+        background: none;
+        color: #5a6d7a;
+        padding: 12px 2px;
+      }
+      nav .selected {
+        color: #086b60;
+        border-bottom-color: #09796c;
+      }
+      #selectbar {
+        margin: 18px 0 12px;
+        padding: 0 5px;
+      }
+      label {
+        cursor: pointer;
+      }
+      input[type="checkbox"] {
+        height: 19px;
+        width: 19px;
+        vertical-align: middle;
+        accent-color: #087669;
+        margin: 0 6px 0 0;
+      }
+      article,
+      .empty {
+        background: white;
+        border: 1px solid #dce4e8;
+        border-radius: 13px;
+        padding: 20px;
+        margin-bottom: 12px;
+      }
+      article {
+        display: flex;
+        gap: 13px;
+        align-items: flex-start;
+      }
+      article.chosen {
+        border-color: #159d87;
+        background: #f6fffc;
+      }
+      article input {
+        flex-shrink: 0;
+        margin-top: 5px !important;
+      }
+      .content {
+        flex: 1;
+        min-width: 0;
+        overflow-wrap: anywhere;
+      }
+      .title {
+        font-size: 17px;
+        font-weight: 700;
+        overflow-wrap: anywhere;
+      }
+      .info {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 6px 16px;
+        margin: 6px 0 10px;
+        color: #556c7c;
+        font-size: 14px;
+      }
+      .reason {
+        background: #eef5f4;
+        padding: 9px 13px;
+        border-radius: 8px;
+        color: #2d5652;
+        font-size: 14px;
+      }
+      details {
+        margin-top: 9px;
+        font-size: 13px;
+        color: #536b7a;
+      }
+      summary {
+        cursor: pointer;
+      }
+      code {
+        font: 13px monospace;
+      }
+      .tag {
+        background: #e0f3ec;
+        color: #12695b;
+        font-size: 12px;
+        font-weight: 700;
+        padding: 3px 8px;
+        border-radius: 6px;
+      }
+      .empty {
+        padding: 52px 20px;
+        text-align: center;
+        color: #5e7383;
+      }
+      .empty strong {
+        display: block;
+        color: #1c3343;
+        margin-bottom: 5px;
+        font-size: 18px;
+      }
+      #actions {
+        position: sticky;
+        bottom: 12px;
+        background: #142f3f;
+        color: white;
+        padding: 15px 19px;
+        border-radius: 14px;
+        box-shadow: 0 6px 22px #12324122;
+      }
+      #actions button {
+        background: #89ebce;
+        color: #122b39;
+      }
+      #warn,
+      #feedback,
+      .bad {
+        color: #ae352d;
+      }
+      #warn,
+      #feedback {
+        margin: 10px 0;
+      }
+      dialog {
+        color: inherit;
+        width: min(550px, 94%);
+      }
+      dialog::backdrop {
+        background: #112c3d80;
+      }
+      #summary {
+        max-height: 40vh;
+        overflow: auto;
+        overflow-wrap: anywhere;
+        padding-left: 22px;
+      }
+      li {
+        margin-bottom: 12px;
+      }
+      progress {
+        width: 100%;
+        accent-color: #148570;
+      }
+      #refresh {
+        font-size: 14px;
+      }
+      #status {
+        font-size: 13px;
+      }
+      #notice {
+        margin-top: 14px;
+        color: #79500a;
+      }
+      @media (max-width: 570px) {
+        .wrap {
+          padding: 0 14px;
+        }
+        .bar {
+          height: 58px;
+        }
+        article {
+          padding: 14px;
+          gap: 6px;
+        }
+        h1 {
+          font-size: 26px;
+        }
+        #auth,
+        dialog {
+          padding: 22px;
+        }
+        #actions {
+          bottom: 5px;
+          padding: 12px;
+        }
+        #actions button {
+          flex: 1;
+        }
+        #actions span {
+          font-size: 14px;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <header>
+      <div class="wrap bar">
+        <div class="brand">
+          <span class="mark" aria-hidden="true"
+            ><i style="height: 9px"></i><i style="height: 19px"></i
+            ><i style="height: 13px"></i><i style="height: 23px"></i
+            ><i style="height: 9px"></i></span
+          >SlskAgent
+        </div>
+        <button hidden id="signout">登出</button>
+      </div>
+    </header>
+    <main class="wrap">
+      <form id="auth">
+        <h2>開啟推薦清單</h2>
+        <p class="muted">
+          使用伺服器目錄中的 <code>owner.token</code> 登入，查看推薦與管理下載。
+        </p>
+        <label for="key">管理者 Token</label
+        ><input
+          id="key"
+          type="password"
+          required
+          autocomplete="off"
+          placeholder="只貼上 Token 本身"
+        />
+        <button>查看推薦</button>
+        <div role="alert" id="feedback"></div>
+        <small>金鑰只保留在本頁記憶體中。重新整理後需再次登入。</small>
+      </form>
+      <section id="board" hidden>
+        <div class="end">
+          <div>
+            <div class="row">
+              <h1>推薦清單</h1>
+              <span id="mode" hidden>示範模式</span>
+            </div>
+            <div id="status" class="muted"></div>
+          </div>
+          <button id="refresh" class="alt">重新載入</button>
+        </div>
+        <div id="notice"></div>
+        <nav><button id="inbox"></button><button id="history"></button></nav>
+        <div id="warn" role="alert"></div>
+        <div id="selectbar" class="end">
+          <label><input type="checkbox" id="all" />全選可下載項目</label
+          ><small>每次最多 50 筆</small>
+        </div>
+        <div id="list"></div>
+        <div id="actions" class="end">
+          <span id="total"></span><button id="go" disabled>下載所選</button>
+        </div>
+      </section>
+    </main>
+    <dialog id="confirm">
+      <h2 id="heading">確認下載</h2>
+      <p id="destination"></p>
+      <ol id="summary"></ol>
+      <div class="end">
+        <button id="back" class="alt">返回清單</button
+        ><button id="send">確認加入佇列</button>
+      </div>
+    </dialog>
+    <script>
+      "use strict";
+      const $ = (id) => document.getElementById(id),
+        base = new URL(location.href);
+      base.search = base.hash = "";
+      base.pathname = base.pathname.replace(/recommendations\/?$/, "");
+      const selected = new Set(),
+        size = (n) => (n / 1048576).toFixed(2) + " MiB";
+      let token = "",
+        data = null,
+        tab = "inbox",
+        available = [],
+        batch = [],
+        busy = false,
+        epoch = 0;
+      function node(name, text, cls) {
+        const e = document.createElement(name);
+        if (text != null) e.textContent = text;
+        if (cls) e.className = cls;
+        return e;
+      }
+      function logout() {
+        epoch++;
+        token = "";
+        data = null;
+        selected.clear();
+        available = [];
+        batch = [];
+        tab = "inbox";
+        busy = false;
+        $("confirm").close();
+        $("list").textContent =
+          $("summary").textContent =
+          $("feedback").textContent =
+          $("warn").textContent =
+            "";
+        $("auth").hidden = false;
+        $("board").hidden = $("signout").hidden = true;
+        $("key").value = "";
+      }
+      async function api(route, body) {
+        const r = await fetch(new URL("review/" + route, base), {
+          method: body ? "POST" : "GET",
+          cache: "no-store",
+          redirect: "error",
+          headers: {
+            Authorization: "Bearer " + token,
+            "Content-Type": "application/json",
+          },
+          body: body ? JSON.stringify(body) : undefined,
+        });
+        if (r.status === 401)
+          throw Error("金鑰無效，請使用 owner.token，不能使用 agent.token。");
+        const result = await r.json();
+        if (!r.ok) throw Error(result.error || "請求失敗");
+        return result;
+      }
+      const picked = () => available.filter((x) => selected.has(x.revision));
+      function update() {
+        const rows = picked();
+        $("all").checked = rows.length > 0 && rows.length === available.length;
+        $("all").indeterminate =
+          rows.length > 0 && rows.length < available.length;
+        $("total").textContent =
+          "已選 " +
+          rows.length +
+          " 筆 · " +
+          size(rows.reduce((n, x) => n + x.size, 0));
+        $("go").disabled = !rows.length || !data.enabled;
+        $("go").textContent = data.demo ? "模擬下載" : "下載所選";
+      }
+      const states = {
+        queued: "排隊中",
+        starting: "連線中",
+        active: "傳輸中",
+        complete: "已下載",
+        failed: "下載失敗",
+        simulated: "模擬完成",
+      };
+      function draw() {
+        const history = tab === "history",
+          list = $("list");
+        const rows = history ? data.transfers.slice().reverse() : data.items;
+        const open = new Set(
+          Array.from(
+            list.querySelectorAll("details[open]"),
+            (d) => d.dataset.key,
+          ),
+        );
+        const tracking = new Map(
+          data.transfers.map((t) => [t.candidate_id, t]),
+        );
+        available = data.items.filter(
+          (x) =>
+            x.candidate_id &&
+            (!tracking.has(x.candidate_id) ||
+              tracking.get(x.candidate_id).state === "failed"),
+        );
+        for (const id of selected)
+          if (!available.some((x) => x.revision === id)) selected.delete(id);
+        $("inbox").textContent = "推薦結果  " + data.items.length;
+        $("history").textContent = "下載紀錄  " + data.transfers.length;
+        for (const k of ["inbox", "history"])
+          $(k).classList.toggle("selected", k === tab);
+        $("selectbar").hidden = $("actions").hidden =
+          history || !available.length || !data.enabled;
+        $("mode").hidden = !data.demo;
+        $("notice").textContent =
+          (data.demo ? "模擬資料，不會下載實際檔案。 " : "") +
+          (!data.enabled
+            ? "目前只能查看。請使用 --allow-download 重新啟動後再搜尋。"
+            : "");
+        $("status").textContent =
+          "更新於 " +
+          new Date().toLocaleTimeString() +
+          " · " +
+          (history ? "紀錄保留至服務重啟" : "搜尋建立後 30 分鐘內有效");
+        list.textContent = "";
+        if (!rows.length) {
+          const empty = node("div", null, "empty");
+          empty.append(
+            node("strong", history ? "尚無下載紀錄" : "目前沒有推薦"),
+            node(
+              "span",
+              history
+                ? "確認下載後，進度會顯示在這裡。"
+                : "請先搜尋並提交推薦。只有搜尋結果時，這裡不會出現項目。",
+            ),
+          );
+          list.append(empty);
+        }
+        for (const r of rows) {
+          const card = node("article"),
+            box = node("div", null, "content"),
+            id = r.candidate_id,
+            t = tracking.get(id);
+          if (!history && data.enabled && available.includes(r)) {
+            const check = node("input");
+            check.type = "checkbox";
+            check.checked = selected.has(r.revision);
+            check.setAttribute("aria-label", "選取 " + r.file);
+            card.classList.toggle("chosen", check.checked);
+            check.onchange = () => {
+              if (check.checked && selected.size >= 50) {
+                check.checked = false;
+                $("warn").textContent = "每批最多 50 筆";
+                return;
+              }
+              if (check.checked) selected.add(r.revision);
+              else selected.delete(r.revision);
+              card.classList.toggle("chosen", check.checked);
+              update();
+            };
+            card.append(check);
+          }
+          const top = node("div", null, "end");
+          top.append(
+            node("div", id ? r.file.split(/[\\/]/).pop() : r.query, "title"),
+            node(
+              "span",
+              t ? states[t.state] : id ? "待確認" : "無合適候選",
+              "tag",
+            ),
+          );
+          box.append(top);
+          const meta = node("div", null, "info");
+          if (id)
+            for (const s of [
+              size(r.size),
+              "分享者 " + r.user,
+              "搜尋 " + r.query,
+            ])
+              meta.append(node("span", s));
+          if (!history)
+            meta.append(
+              node("span", "剩餘 " + Math.ceil(r.expires_in / 60) + " 分鐘"),
+            );
+          box.append(meta, node("div", "推薦理由　" + r.reason, "reason"));
+          if (t) {
+            if (["active", "starting", "queued"].includes(t.state)) {
+              const bar = node("progress");
+              bar.max = r.size || 1;
+              bar.value = t.received;
+              box.append(
+                bar,
+                node(
+                  "small",
+                  (t.detail || states[t.state]) +
+                    " · " +
+                    size(t.received) +
+                    " / " +
+                    size(r.size) +
+                    " · " +
+                    Math.round(t.speed / 1024) +
+                    " KiB/s",
+                ),
+              );
+            }
+            if (t.error) box.append(node("div", t.error, "bad"));
+            if (t.saved) box.append(node("div", "已存入 downloads/" + t.saved));
+          }
+          if (id) {
+            const more = node("details");
+            more.dataset.key = id;
+            more.open = open.has(id);
+            more.append(
+              node("summary", "檔案路徑與編號"),
+              node("div", r.file),
+              node("code", id),
+            );
+            box.append(more);
+          }
+          card.append(box);
+          list.append(card);
+        }
+        update();
+      }
+      async function refresh() {
+        if (!token || busy || $("confirm").open) return;
+        busy = true;
+        const stamp = epoch;
+        try {
+          const result = await api("items");
+          if (stamp !== epoch) return;
+          data = result;
+          $("auth").hidden = true;
+          $("signout").hidden = $("board").hidden = false;
+          $("feedback").textContent = "";
+          draw();
+        } catch (e) {
+          if (stamp === epoch)
+            $(data ? "warn" : "feedback").textContent = e.message;
+        } finally {
+          if (stamp === epoch) busy = false;
+        }
+      }
+      $("auth").onsubmit = (e) => {
+        e.preventDefault();
+        if (busy) return;
+        token = $("key").value.trim();
+        $("key").value = "";
+        refresh();
+      };
+      $("signout").onclick = logout;
+      $("refresh").onclick = () => {
+        $("warn").textContent = "";
+        refresh();
+      };
+      for (const k of ["inbox", "history"])
+        $(k).onclick = () => {
+          tab = k;
+          draw();
+        };
+      $("all").onchange = () => {
+        selected.clear();
+        if ($("all").checked)
+          available.slice(0, 50).forEach((r) => selected.add(r.revision));
+        draw();
+      };
+      $("go").onclick = () => {
+        batch = picked();
+        if (!batch.length) return;
+        $("heading").textContent =
+          (data.demo ? "確認模擬下載" : "確認下載") +
+          " · " +
+          batch.length +
+          " 筆";
+        $("destination").textContent = data.demo
+          ? "示範模式不會寫入音檔。"
+          : "請確認你有權下載以下檔案。音檔會存到伺服器的 downloads/ 目錄。";
+        $("summary").textContent = "";
+        batch.forEach((r) => {
+          const li = node("li");
+          li.style.overflowWrap = "anywhere";
+          li.append(
+            node("div", r.file),
+            node("small", r.user + " · " + size(r.size)),
+          );
+          $("summary").append(li);
+        });
+        $("confirm").showModal();
+      };
+      $("back").onclick = () => $("confirm").close();
+      $("confirm").oncancel = (e) => {
+        if ($("send").disabled) e.preventDefault();
+      };
+      $("send").onclick = async () => {
+        $("send").disabled = $("back").disabled = true;
+        $("warn").textContent = "";
+        try {
+          await api("downloads", {
+            items: batch.map((r) => ({
+              candidate_id: r.candidate_id,
+              revision: r.revision,
+            })),
+          });
+          selected.clear();
+          tab = "history";
+        } catch (e) {
+          $("warn").textContent = e.message;
+        } finally {
+          $("confirm").close();
+          $("send").disabled = $("back").disabled = false;
+          await refresh();
+        }
+      };
+      setInterval(() => {
+        if (data && !document.hidden) refresh();
+      }, 3000);
+    </script>
+  </body>
+</html>

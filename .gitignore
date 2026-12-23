@@ -4,3 +4,4 @@ agent.token
 __pycache__/
 downloads/
 results.*
+owner.token

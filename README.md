@@ -1,8 +1,8 @@
 # SlskAgent
 
-SlskAgent 是給 MuseAI 等 Agent 使用的本機 Soulseek 搜尋服務。你用自然語言描述想找的音檔，Agent 透過 REST API 搜尋、比較版本並提出建議。**最後由你在伺服器視窗確認是否下載。**
+SlskAgent 是給 MuseAI 等 Agent 使用的本機 Soulseek 搜尋服務。你用自然語言描述想找的音檔，Agent 透過 REST API 搜尋、比較版本並提出建議。**最後由你在推薦頁勾選並確認是否下載。**
 
-[Swagger UI](#swagger) · [離線試跑](#demo) · [MuseAI 串接方式](#muse) · [REST API](#api) · [正式使用](#live) · [測試與限制](#tests)
+[推薦清單](#review) · [Swagger UI](#swagger) · [離線試跑](#demo) · [MuseAI 串接方式](#muse) · [REST API](#api) · [正式使用](#live) · [測試與限制](#tests)
 
 ## 目前做到了什麼
 
@@ -10,7 +10,7 @@ SlskAgent 是給 MuseAI 等 Agent 使用的本機 Soulseek 搜尋服務。你用
 | --- | --- |
 | Python 服務 | 維持 Soulseek 連線、非同步搜尋公開音檔、去重、初步排序、暫存候選與最後一次推薦 |
 | MuseAI 或其他外部 Agent | 透過三個工具取得候選，依使用者需求比較並回報首選，也能明確表示無合適結果 |
-| 本機使用者 | 在啟用下載的伺服器視窗核對分享者、完整路徑與檔案大小，確認後查看傳輸進度 |
+| 本機使用者 | 在推薦頁查看理由與完整路徑，批次勾選後確認下載並追蹤進度，也可沿用主控台 |
 
 目前可獨立執行，尚未整合 Uni2Share。服務不含語言模型，不需設定模型金鑰。只啟動伺服器會得到規則排序，語意判斷由你另外接入的 Agent 完成。
 
@@ -44,6 +44,26 @@ py -3.8 agent.py recommend SID CID "歌手、曲名與指定的 Live 版本相�
 ```
 
 第一個視窗會顯示建議。輸入完整候選編號，按 Enter 預覽，再輸入 `YES` 模擬確認或 `NO` 取消。用 Ctrl+C 停止服務。
+
+<a id="review"></a>
+## 查看推薦與批次下載
+
+開啟 **`{BASE_URL}/recommendations`**。例如 Nginx 的路徑前綴是 `/slsk`，請開啟 `https://example.org/slsk/recommendations`。本機測試時可在服務啟動網址後加上 `/recommendations`。
+
+1. 使用 `server.py --allow-download` 啟動。想先試介面可加上 `--demo`，照上方步驟搜尋並送出推薦，模擬模式不會寫入音檔。未開啟下載時，頁面只能查看。
+2. 首次啟動新版服務會在專案目錄建立 `owner.token`。在頁面貼上這個檔案的內容，無須加 Bearer。頁面只在記憶體保留金鑰，登出或重新整理後須重新登入。
+3. 每次搜尋顯示最後一筆已提交的推薦。只有搜尋、尚未送出推薦時，清單不會顯示該次搜尋。若推薦為空，會顯示理由，無法勾選。每筆自搜尋建立起保留 30 分鐘。
+4. 逐筆勾選或全選，每批最多 50 筆。按「下載所選」，核對分享者、完整路徑和總大小後按「確認加入佇列」。若推薦已變更或過期，整批不會加入，請重新勾選。請勿重複選取同一分享者的相同檔案。
+5. 「下載紀錄」每 3 秒更新排隊狀態、傳輸進度及失敗原因。依序處理，單筆失敗會繼續下一筆。可回推薦結果重試未過期的失敗項目。關閉網頁不影響已確認的工作。重啟服務會清空記憶體中的推薦、佇列與紀錄。
+
+**音檔存放於伺服器的 `downloads/` 目錄**，與 `server.py` 同層。瀏覽器負責管理下載，不會把音檔另存到手機或電腦的瀏覽器下載目錄。
+
+| 角色 | 金鑰 | 可用操作 |
+| --- | --- | --- |
+| MuseAI、Swagger UI | `agent.token` | 搜尋、查詢、記錄推薦 |
+| 推薦頁 | `owner.token` | 查看推薦與下載紀錄、確認下載 |
+
+管理頁的 `GET /review/items` 和 `POST /review/downloads` 使用獨立金鑰，不列入 Agent 的 OpenAPI。不要把 `owner.token` 提供給 Agent。透過 Nginx 使用請啟用 HTTPS，將 `/recommendations` 和 `/review/` 一起代理，保留 Authorization 標頭。
 
 <a id="swagger"></a>
 ## 用 Swagger UI 測試 API
@@ -152,11 +172,11 @@ $r.candidates | Format-Table candidate_id,filename,text_score,extra_versions
 | 目的 | PowerShell 指令 |
 | --- | --- |
 | 只搜尋與推薦（預設） | `.\.venv\Scripts\python.exe server.py` |
-| 加開本機下載確認 | `.\.venv\Scripts\python.exe server.py --allow-download` |
+| 開啟網頁及主控台下載確認 | `.\.venv\Scripts\python.exe server.py --allow-download` |
 
-兩種模式都只有上述三個 HTTP 工具。下載須在啟用確認的伺服器視窗輸入候選編號，核對路徑、分享者、大小和下載權限後輸入 `YES`。檔案寫入 `downloads/`，一次一個，含排隊最多 1,800 秒。完成時核對檔案大小。
+兩種模式都保留相同的三個 Agent 工具。除推薦頁外，也可在啟用下載的伺服器視窗輸入候選編號，核對路徑、分享者、大小和下載權限後輸入 `YES`。檔案寫入 `downloads/`，一次一個，含排隊最多 1,800 秒。完成時核對檔案大小。
 
-**保護本機資料** — `account.json` 內含明文密碼。不要分享或提交該檔、`agent.token` 或下載內容。要更換 API 金鑰，停止服務、移除 `agent.token` 後重新啟動並更新工具設定。請勿將服務直接公開上網。若 Agent 有完整 Shell 或桌面控制權，仍可繞過這三個工具的權限範圍。
+**保護本機資料** — `account.json` 內含明文密碼。不要分享或提交該檔、`agent.token`、`owner.token` 或下載內容。要更換 API 金鑰，停止服務、移除 `agent.token` 後重新啟動並更新工具設定。請勿將服務直接公開上網。若 Agent 有完整 Shell 或桌面控制權，仍可繞過這三個工具的權限範圍。
 
 <a id="tests"></a>
 ## 測試與限制
@@ -165,7 +185,7 @@ $r.candidates | Format-Table candidate_id,filename,text_score,extra_versions
 .\.venv\Scripts\python.exe -m unittest -v
 ```
 
-已在 Linux、CPython 3.8.20 通過 16 項離線測試。[API 測試](test_api.py) 涵蓋驗證、版本排序、空結果、編號歸屬、過期與人工確認。[底層測試](test_slsk.py) 涵蓋搜尋、選檔、下載開關、完成、失敗和逾時。測試模擬 P2P 連線，尚未驗證 Windows 7 搭配 Python 3.8.9、實際 Soulseek 傳輸或 MuseAI 端到端串接。
+已在 Linux、CPython 3.8.20 通過 23 項離線測試。[推薦頁測試](test_review.py) 涵蓋權限隔離、批次確認、拒絕過期或重複項目、失敗重試與離線模擬。[API 測試](test_api.py) 涵蓋驗證、版本排序、空結果、編號歸屬、過期與人工確認。[底層測試](test_slsk.py) 涵蓋搜尋、選檔、下載開關、完成、失敗和逾時。測試模擬 P2P 連線，尚未驗證 Windows 7 搭配 Python 3.8.9、實際 Soulseek 傳輸或 MuseAI 端到端串接。
 
 | 情況 | 處理方式 |
 | --- | --- |

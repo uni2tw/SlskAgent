@@ -1,4 +1,4 @@
-"""Local search and recommendation tools. Only the local console can approve downloads."""
+"""Local search and recommendation tools. Downloads require owner approval."""
 import argparse
 import asyncio
 import json
@@ -13,6 +13,7 @@ from pathlib import Path, PureWindowsPath
 from swagger_ui_bundle import swagger_ui_path
 
 from aiohttp import web
+from review import Review, review_page
 from slsk_search_py38 import BASE, AUDIO, SlskSearcher, display, validate, progress
 
 VERSIONS = {
@@ -94,6 +95,7 @@ class Service:
         self.task = None
         self.download_task = None
         self.pending = None
+        self.console_busy = False
 
     def prune(self):
         now = time.monotonic()
@@ -161,6 +163,7 @@ class Service:
             raise web.HTTPBadRequest(text="Invalid candidate for this search")
         reason = field(data, "reason", 500)
         rec = dict(candidate_id=cid, reason=reason)
+        job["revision"] = secrets.token_hex(8)
         job["public"]["recommendation"] = rec
         print("\nAgent 建議（僅文字）", cid or "無合適候選", reason, flush=True)
         return web.json_response(rec)
@@ -193,6 +196,7 @@ class Service:
         elif self.demo:
             print("示範模式，不下載")
         elif self.client.allow_download:
+            self.console_busy = True
             self.download_task = asyncio.create_task(self.download(row))
 
     async def download(self, row):
@@ -201,6 +205,9 @@ class Service:
             print("\n完成", path)
         except Exception as exc:
             print("\n下載失敗", type(exc).__name__, display(str(exc)))
+
+        finally:
+            self.console_busy = False
 
     async def close(self, app):
         tasks = [t for t in (self.task, self.download_task) if t]
@@ -262,14 +269,20 @@ async def documentation(request):
                             headers=headers)
 
 
-def make_app(service, token):
+def make_app(service, token, owner_token=None, enabled=False):
+    if owner_token == token:
+        raise ValueError("owner.token must differ from agent.token")
+    review = Review(service, enabled)
+    owner_handlers = (review.listing, review.approve)
+
     @web.middleware
     async def guard(request, handler):
-        if handler is documentation:
+        if handler in (documentation, review_page):
             return await handler(request)
         supplied = request.headers.get("Authorization", "")
         try:
-            if not secrets.compare_digest(supplied.encode(), ("Bearer " + token).encode()):
+            expected = owner_token if handler in owner_handlers else token
+            if not expected or not secrets.compare_digest(supplied.encode(), ("Bearer " + expected).encode()):
                 raise web.HTTPUnauthorized(text="Bearer token required")
             if request.method == "POST" and request.content_type != "application/json":
                 raise web.HTTPUnsupportedMediaType(text="Use application/json")
@@ -282,6 +295,11 @@ def make_app(service, token):
     for path in ("/docs", "/docs/", "/docs/init.js", "/docs/swagger-ui.css",
                  "/docs/swagger-ui-bundle.js", "/openapi.json"):
         app.router.add_get(path, documentation)
+    # Use a separate owner-only namespace, with no fallback to the agent token.
+    app.add_routes([web.get("/recommendations", review_page),
+                    web.get("/recommendations/", review_page),
+                    web.get("/review/items", review.listing, allow_head=False),
+                    web.post("/review/downloads", review.approve)])
     app.add_routes([web.post("/searches", service.start),
                     web.get("/searches/{sid}", service.results),
                     web.post("/searches/{sid}/recommendation", service.recommend)])
@@ -289,20 +307,29 @@ def make_app(service, token):
     return app
 
 
-async def startup(args):
-    path = BASE / "agent.token"
+def read_key(name):
+    path = BASE / name
     if not path.exists():
         path.write_text(secrets.token_urlsafe(32), encoding="ascii")
         path.chmod(0o600)
     token = path.read_text(encoding="ascii").strip()
     if len(token) < 24:
-        raise ValueError("agent.token 太短")
+        raise ValueError(name + " 太短")
+    return token
+
+
+async def startup(args):
+    token = read_key("agent.token")
+    owner_token = read_key("owner.token")
+    if owner_token == token:
+        raise ValueError("owner.token must differ from agent.token")
+
     client = None
     if not args.demo:
         client = SlskSearcher(allow_download=args.allow_download)
         await client.__aenter__()
     service = Service(client, args.demo)
-    app = make_app(service, token)
+    app = make_app(service, token, owner_token, args.allow_download)
     if client:
         app.on_cleanup.append(stop_callback(client))
     if args.allow_download:
