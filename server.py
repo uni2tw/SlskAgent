@@ -1,0 +1,273 @@
+"""Local search and recommendation tools. Only the local console can approve downloads."""
+import argparse
+import asyncio
+import json
+import re
+import secrets
+import sys
+import threading
+import time
+import unicodedata
+from difflib import SequenceMatcher
+from pathlib import PureWindowsPath
+
+from aiohttp import web
+from slsk_search_py38 import BASE, AUDIO, SlskSearcher, display, validate, progress
+
+VERSIONS = {
+    "live": r"\blive\b|現場|现场|演唱會",
+    "remix": r"\b(remix|mix)\b|混音",
+    "cover": r"\bcover\b|翻唱",
+    "instrumental": r"\b(instrumental|karaoke|off vocal)\b|伴奏|純音樂",
+    "acoustic": r"\bacoustic\b|不插電",
+    "demo": r"\bdemo\b", "remaster": r"\bremaster(ed)?\b",
+    "short": r"\b(tv size|short ver|radio edit)\b",
+    "sped/slowed": r"\b(sped up|slowed|nightcore)\b",
+}
+
+
+def norm(s):
+    return re.sub(r"[\W_]+", " ", unicodedata.normalize("NFKC", s).casefold()).strip()
+
+
+def versions(s):
+    return {k for k, pattern in VERSIONS.items() if re.search(pattern, s)}
+
+
+def prepare(row, query, artist, title):
+    validate(row)
+    p = PureWindowsPath(row["file"])
+    stem = re.sub(r"^\s*\d{1,3}\s*[-.)_ ]+\s*", "", p.stem)
+    name = norm(stem) or norm(p.stem)
+    context = norm(" ".join(p.parts[-4:-1]))
+    all_text = (context + " " + name).strip()
+    target = norm(title or query)
+    group = norm(artist)
+    requested = norm(" ".join((query, artist, title)))
+    found = versions(name)
+    wanted = versions(requested)
+    extra, missing = found - wanted, wanted - found
+    def has(term, text):
+        return (" " + term + " ") in (" " + text + " ") or (
+            not term.isascii() and term in text)
+    terms = set(target.split())
+    matched = sorted(t for t in terms if has(t, all_text))
+    in_name = sorted(t for t in terms if has(t, name))
+    artist_match = has(group, all_text) if group else None
+    expected = norm(artist + " " + title) if title else target
+    similarity = max(SequenceMatcher(None, t, name).ratio() for t in (target, expected))
+    if title and has(target, name):
+        similarity = 1
+    score = (40*len(matched) + 25*len(in_name))/max(1, len(terms)) + 35*similarity
+    if group and not artist_match:
+        score -= 30
+    score -= 23*len(extra) + 28*len(missing)
+    return dict(filename=p.name, folders=[display(x) for x in p.parts[-4:-1]],
+                user=display(row["user"]), size_bytes=row["size"], format=p.suffix[1:].lower(),
+                free_slots=row["free_slots"], queue_size=row["queue_size"], speed_Bps=row["speed"],
+                text_score=round(max(0, score), 1), artist_match=artist_match,
+                terms_in_filename=in_name, terms_not_found=sorted(terms-set(matched)),
+                extra_versions=sorted(extra), missing_versions=sorted(missing))
+
+
+def demo_rows():
+    return [dict(user="demo" + str(i), file="Sample Band\\Album\\" + n,
+                 size=4000000*(i+1), free_slots=i != 0, queue_size=0 if i else 2, speed=100000)
+            for i, n in enumerate(["01 - Sample Band - Blue Sky.flac",
+                                    "Sample Band - Blue Sky (Live).mp3",
+                                    "Blue Sky (Instrumental).flac",
+                                    "Sample Band - Blue Sky (Remix).flac"])]
+
+
+def field(data, key, limit, required=True):
+    val = data.get(key, "")
+    if not isinstance(val, str) or len(val) > limit or not val.isprintable() or (required and not val.strip()):
+        raise web.HTTPBadRequest(text="Invalid field " + key)
+    return val.strip()
+
+
+class Service:
+    def __init__(self, client, demo):
+        self.client, self.demo = client, demo
+        self.jobs = {}
+        self.task = None
+        self.download_task = None
+        self.pending = None
+
+    def prune(self):
+        now = time.monotonic()
+        self.jobs = {k: v for k, v in self.jobs.items() if now-v["created"] < 1800}
+
+    def job(self, sid):
+        self.prune()
+        if sid not in self.jobs:
+            raise web.HTTPNotFound(text="Unknown or expired search")
+        return self.jobs[sid]
+
+    async def start(self, request):
+        data = await request.json()
+        if not isinstance(data, dict) or set(data)-{"query", "artist", "title", "limit"}:
+            raise web.HTTPBadRequest(text="Invalid search body")
+        q = field(data, "query", 180)
+        artist, title = (field(data, k, 120, False) for k in ("artist", "title"))
+        limit = data.get("limit", 10)
+        if not norm(q) or type(limit) is not int or not 1 <= limit <= 50:
+            raise web.HTTPBadRequest(text="Invalid query or limit")
+        self.prune()
+        if (self.task and not self.task.done()) or len(self.jobs) >= 100:
+            raise web.HTTPTooManyRequests(text="Search busy or cache full")
+        sid = secrets.token_hex(6)
+        job = self.jobs[sid] = dict(created=time.monotonic(), rows={}, public=dict(
+            search_id=sid, query=q, artist=artist, title=title, status="searching", demo=self.demo))
+        self.task = asyncio.create_task(self.search(job, limit))
+        return web.json_response(job["public"], status=202)
+
+    async def search(self, job, limit):
+        pub = job["public"]
+        try:
+            rows = demo_rows() if self.demo else await asyncio.wait_for(
+                self.client.search(pub["query"], timeout=25, extensions=AUDIO), 40)
+            choices = []
+            for row in rows:
+                try:
+                    info = prepare(row, pub["query"], pub["artist"], pub["title"])
+                except ValueError:
+                    continue
+                choices.append((info, row))
+            choices.sort(key=lambda pair: (-pair[0]["text_score"], not pair[0]["free_slots"],
+                                           pair[0]["queue_size"], -pair[0]["speed_Bps"]))
+            candidates = []
+            for i, (info, row) in enumerate(choices[:limit], 1):
+                cid = pub["search_id"] + "-" + str(i)
+                job["rows"][cid] = row
+                candidates.append(dict(candidate_id=cid, **info))
+            pub.update(status="done", total=len(choices), candidates=candidates)
+        except Exception as exc:
+            pub.update(status="failed", error=type(exc).__name__)
+            print("搜尋失敗", type(exc).__name__, display(str(exc)))
+
+    async def results(self, request):
+        return web.json_response(self.job(request.match_info["sid"])["public"])
+
+    async def recommend(self, request):
+        job = self.job(request.match_info["sid"])
+        data = await request.json()
+        if not isinstance(data, dict) or set(data) != {"candidate_id", "reason"}:
+            raise web.HTTPBadRequest(text="Require candidate_id and reason only")
+        cid = data["candidate_id"]
+        if job["public"]["status"] != "done" or (cid is not None and
+                (not isinstance(cid, str) or cid not in job["rows"])):
+            raise web.HTTPBadRequest(text="Invalid candidate for this search")
+        reason = field(data, "reason", 500)
+        rec = dict(candidate_id=cid, reason=reason)
+        job["public"]["recommendation"] = rec
+        print("\nAgent 建議（僅文字）", cid or "無合適候選", reason, flush=True)
+        return web.json_response(rec)
+
+    def console(self, line):
+        value = line.strip()
+        if not value:
+            return
+        if self.download_task and not self.download_task.done():
+            print("目前有下載進行中")
+            return
+        if value == "YES" and self.pending:
+            cid = self.pending
+            self.pending = None
+            approved = True
+        else:
+            self.pending = None
+            cid, approved = value, False
+        try:
+            job = self.job(cid.split("-")[0])
+            row = job["rows"][cid]
+        except (web.HTTPNotFound, KeyError):
+            print("無效或已過期的編號，未下載")
+            return
+        if not approved:
+            print("搜尋字", job["public"]["query"], "\n檔案", display(row["file"]),
+                  "\n分享者", display(row["user"]), "\n大小", row["size"], "bytes")
+            self.pending = cid
+            print("確認有權下載後輸入 YES，其他文字取消", flush=True)
+        elif self.demo:
+            print("示範模式，不下載")
+        elif self.client.allow_download:
+            self.download_task = asyncio.create_task(self.download(row))
+
+    async def download(self, row):
+        try:
+            path = await self.client.download(row, on_progress=progress)
+            print("\n完成", path)
+        except Exception as exc:
+            print("\n下載失敗", type(exc).__name__, display(str(exc)))
+
+    async def close(self, app):
+        tasks = [t for t in (self.task, self.download_task) if t]
+        for t in tasks:
+            t.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
+def make_app(service, token):
+    @web.middleware
+    async def guard(request, handler):
+        supplied = request.headers.get("Authorization", "")
+        try:
+            if not secrets.compare_digest(supplied.encode(), ("Bearer " + token).encode()):
+                raise web.HTTPUnauthorized(text="Bearer token required")
+            if request.method == "POST" and request.content_type != "application/json":
+                raise web.HTTPUnsupportedMediaType(text="Use application/json")
+            return await handler(request)
+        except web.HTTPException as err:
+            return web.json_response({"error": err.text}, status=err.status)
+        except (ValueError, UnicodeError):
+            return web.json_response({"error": "Invalid JSON"}, status=400)
+    app = web.Application(middlewares=[guard], client_max_size=8192)
+    app.add_routes([web.post("/searches", service.start),
+                    web.get("/searches/{sid}", service.results),
+                    web.post("/searches/{sid}/recommendation", service.recommend)])
+    app.on_cleanup.append(service.close)
+    return app
+
+
+async def startup(args):
+    path = BASE / "agent.token"
+    if not path.exists():
+        path.write_text(secrets.token_urlsafe(32), encoding="ascii")
+        path.chmod(0o600)
+    token = path.read_text(encoding="ascii").strip()
+    if len(token) < 24:
+        raise ValueError("agent.token 太短")
+    client = None
+    if not args.demo:
+        client = SlskSearcher(allow_download=args.allow_download)
+        await client.__aenter__()
+    service = Service(client, args.demo)
+    app = make_app(service, token)
+    if client:
+        app.on_cleanup.append(stop_callback(client))
+    if args.allow_download:
+        loop = asyncio.get_running_loop()
+        def read_console():
+            for line in sys.stdin:
+                if loop.is_closed():
+                    return
+                loop.call_soon_threadsafe(service.console, line)
+        threading.Thread(target=read_console, daemon=True).start()
+        print("本機確認已開啟，輸入完整 candidate_id 預覽，再輸入 YES 確認")
+    print("示範模式" if args.demo else "Soulseek 已登入", "｜API 金鑰存於 agent.token")
+    return app
+
+
+def stop_callback(client):
+    async def stop(app):
+        await client.__aexit__(None, None, None)
+    return stop
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--demo", action="store_true")
+    parser.add_argument("--allow-download", action="store_true")
+    args = parser.parse_args()
+    web.run_app(startup(args), host="127.0.0.1", port=8787, access_log=None)

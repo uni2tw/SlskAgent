@@ -1,0 +1,6 @@
+account.json
+agent.token
+.venv/
+__pycache__/
+downloads/
+results.*

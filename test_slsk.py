@@ -1,0 +1,97 @@
+import tempfile
+import unittest
+from unittest.mock import patch, AsyncMock
+from aioslsk.search.model import SearchResult
+from aioslsk.protocol.primitives import FileData
+from slsk_search_py38 import SlskSearcher, SoulSeekClient, Path, save, asyncio, json
+
+
+class Tests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.base = Path(tmp.name)
+        for name in ("start", "login", "stop"):
+            mock = patch.object(SoulSeekClient, name, new_callable=AsyncMock)
+            mock.start()
+            self.addCleanup(mock.stop)
+        self.s = await SlskSearcher(base=self.base).__aenter__()
+        self.addAsyncCleanup(self.s.__aexit__, None, None, None)
+        self.manager = self.s.client.transfers
+        self.manager.manage_transfers = AsyncMock()
+        self.row = dict(user="tester", file=r"music\曲目.flac", size=3)
+
+    async def test_search(self):
+        m = self.s.client.searches
+        def respond():
+            req = next(iter(m.requests.values()))
+            f = FileData(1, self.row["file"], 3, "flac", [])
+            req.results.append(SearchResult(req.ticket, "tester", shared_items=[f, f]))
+        with patch.object(self.s.client.network, "send_server_messages", new_callable=AsyncMock):
+            asyncio.get_running_loop().call_later(.005, respond)
+            rows = await self.s.search("曲目", .05, ["flac"])
+        self.assertEqual(len(rows), 1)
+        self.assertFalse(m.requests)
+        save(self.base, {"曲目": rows})
+        self.assertEqual(json.loads((self.base/"results.json").read_text("utf8"))["曲目"][0]["id"], 1)
+        self.assertIn("#1", (self.base/"results.txt").read_text("utf8"))
+
+    async def test_disabled(self):
+        with patch.object(self.manager, "download") as mock:
+            with self.assertRaises(PermissionError):
+                await self.s.download(self.row)
+            mock.assert_not_called()
+
+    async def test_invalid(self):
+        self.s.allow_download = True
+        with self.assertRaises(ValueError):
+            await self.s.download(dict(self.row, file="bad.exe"))
+
+    async def test_timeout(self):
+        self.s.allow_download = True
+        with self.assertRaises(asyncio.TimeoutError):
+            await self.s.download(self.row, timeout=.05)
+        self.assertEqual(self.manager.transfers[0].state.VALUE.name, "ABORTED")
+
+    async def transfer(self, fail):
+        self.s.allow_download = True
+        seen = []
+        task = asyncio.create_task(self.s.download(self.row, timeout=3, on_progress=seen.append))
+        await asyncio.sleep(.03)
+        t = self.manager.transfers[0]
+        if fail:
+            await t.state.fail("denied")
+            with self.assertRaisesRegex(RuntimeError, "denied"):
+                await task
+        else:
+            await t.state.initialize()
+            await self.manager._prepare_download_path(t)
+            await t.state.start_transferring()
+            Path(t.local_path).write_bytes(b"abc")
+            t.bytes_transfered = t.filesize = 3
+            await t.state.complete()
+            path = await task
+            self.assertEqual(path.read_bytes(), b"abc")
+            self.assertEqual(path.parent, self.s.directory)
+            self.assertEqual(seen[-1].state, "COMPLETE")
+
+    async def test_success(self):
+        await self.transfer(False)
+
+    async def test_failure(self):
+        await self.transfer(True)
+
+
+    async def test_selection(self):
+        from slsk_search_py38 import run, argparse
+        other = dict(self.row, file="other.mp3", free_slots=True, queue_size=0)
+        save(self.base, {"test": [other, dict(other, file="b.flac")]})
+        args = argparse.Namespace(base=self.base, download=[2, 2], timeout=2, output=None)
+        with patch.object(SlskSearcher, "download", return_value="test") as mock:
+            self.assertEqual(await run(args), 0)
+            mock.assert_awaited_once()
+            self.assertEqual(mock.await_args.args[0]["file"], "b.flac")
+            args.download = [1, 99]
+            with self.assertRaises(ValueError):
+                await run(args)
+            mock.assert_awaited_once()
