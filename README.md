@@ -24,7 +24,7 @@ git clone https://github.com/uni2tw/SlskAgent.git
 cd SlskAgent
 py -3.8 -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
-.\.venv\Scripts\python.exe server.py --demo --allow-download
+.\.venv\Scripts\python.exe server.py --demo
 ```
 
 保留第一個視窗。在同一目錄開啟第二個 PowerShell，依序執行下列兩次搜尋。
@@ -50,7 +50,7 @@ py -3.8 agent.py recommend SID CID "歌手、曲名與指定的 Live 版本相�
 
 開啟 **`{BASE_URL}/recommendations`**。例如 Nginx 的路徑前綴是 `/slsk`，請開啟 `https://example.org/slsk/recommendations`。本機測試時可在服務啟動網址後加上 `/recommendations`。
 
-1. 使用 `server.py --allow-download` 啟動。想先試介面可加上 `--demo`，照上方步驟搜尋並送出推薦，模擬模式不會寫入音檔。未開啟下載時，頁面只能查看。
+1. 使用 `server.py` 啟動。想先試介面可加上 `--demo`，照上方步驟搜尋並送出推薦，模擬模式不會寫入音檔。
 2. 首次啟動新版服務會在專案目錄建立 `owner.token`。在頁面貼上這個檔案的內容，無須加 Bearer。頁面只在記憶體保留金鑰，登出或重新整理後須重新登入。
 3. 每次搜尋顯示最後一筆已提交的推薦。只有搜尋、尚未送出推薦時，清單不會顯示該次搜尋。若推薦為空，會顯示理由，無法勾選。每筆自搜尋建立起保留 30 分鐘。
 4. 逐筆勾選或全選，每批最多 50 筆。按「下載所選」，核對分享者、完整路徑和總大小後按「確認加入佇列」。若推薦已變更或過期，整批不會加入，請重新勾選。請勿重複選取同一分享者的相同檔案。
@@ -169,12 +169,11 @@ $r.candidates | Format-Table candidate_id,filename,text_score,extra_versions
 
 先停止示範服務。第一次正式啟動會產生 `account.json` 並嘗試登入。要沿用帳號，請在啟動前將自己的 `account.json` 放在專案目錄，包含 `username` 和 `password` 兩個欄位。避免同一帳號同時登入其他客戶端。
 
-| 目的 | PowerShell 指令 |
-| --- | --- |
-| 只搜尋與推薦（預設） | `.\.venv\Scripts\python.exe server.py` |
-| 開啟網頁及主控台下載確認 | `.\.venv\Scripts\python.exe server.py --allow-download` |
+~~~powershell
+.\.venv\Scripts\python.exe server.py
+~~~
 
-兩種模式都保留相同的三個 Agent 工具。除推薦頁外，也可在啟用下載的伺服器視窗輸入候選編號，核對路徑、分享者、大小和下載權限後輸入 `YES`。檔案寫入 `downloads/`，一次一個，含排隊最多 1,800 秒。完成時核對檔案大小。
+正式模式啟動後即可使用推薦頁確認下載。Agent 提交推薦不會自動下載。若在互動式終端執行，也可在伺服器視窗輸入候選編號，核對路徑、分享者、大小和下載權限後輸入 `YES`。檔案寫入 `downloads/`，一次一個，含排隊最多 1,800 秒。完成時核對檔案大小。
 
 **保護本機資料** — `account.json` 內含明文密碼。不要分享或提交該檔、`agent.token`、`owner.token` 或下載內容。要更換 API 金鑰，停止服務、移除 `agent.token` 後重新啟動並更新工具設定。請勿將服務直接公開上網。若 Agent 有完整 Shell 或桌面控制權，仍可繞過這三個工具的權限範圍。
 

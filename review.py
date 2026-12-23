@@ -15,9 +15,8 @@ async def review_page(request):
 
 
 class Review:
-    def __init__(self, service, enabled):
+    def __init__(self, service):
         self.service = service
-        self.enabled = enabled
         self.transfers = {}
         self.queue = asyncio.Queue()
 
@@ -35,13 +34,11 @@ class Review:
                        **(job["rows"][cid] if cid else {}))
 
     async def listing(self, request):
-        return web.json_response(dict(enabled=self.enabled, demo=self.service.demo,
+        return web.json_response(dict(enabled=True, demo=self.service.demo,
                                       items=list(self.current()), transfers=list(self.transfers.values())),
                                  headers={"Cache-Control": "no-store"})
 
     async def approve(self, request):
-        if not self.enabled:
-            raise web.HTTPForbidden(text="請使用 --allow-download 啟動服務")
         if self.service.console_busy:
             raise web.HTTPConflict(text="主控台下載中，請稍後再試")
         data = await request.json()

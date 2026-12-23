@@ -269,10 +269,10 @@ async def documentation(request):
                             headers=headers)
 
 
-def make_app(service, token, owner_token=None, enabled=False):
+def make_app(service, token, owner_token=None):
     if owner_token == token:
         raise ValueError("owner.token must differ from agent.token")
-    review = Review(service, enabled)
+    review = Review(service)
     owner_handlers = (review.listing, review.approve)
 
     @web.middleware
@@ -326,13 +326,13 @@ async def startup(args):
 
     client = None
     if not args.demo:
-        client = SlskSearcher(allow_download=args.allow_download)
+        client = SlskSearcher(allow_download=True)
         await client.__aenter__()
     service = Service(client, args.demo)
-    app = make_app(service, token, owner_token, args.allow_download)
+    app = make_app(service, token, owner_token)
     if client:
         app.on_cleanup.append(stop_callback(client))
-    if args.allow_download:
+    if sys.stdin is not None and sys.stdin.isatty():
         loop = asyncio.get_running_loop()
         def read_console():
             for line in sys.stdin:
@@ -354,6 +354,5 @@ def stop_callback(client):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--demo", action="store_true")
-    parser.add_argument("--allow-download", action="store_true")
     args = parser.parse_args()
     web.run_app(startup(args), host="127.0.0.1", port=8787, access_log=None)

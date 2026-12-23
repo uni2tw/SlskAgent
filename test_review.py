@@ -1,8 +1,9 @@
 import asyncio
 import unittest
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 from aiohttp.test_utils import TestClient, TestServer
-from server import Service, make_app, demo_rows
+from types import SimpleNamespace
+from server import startup, Service, make_app, demo_rows
 
 
 class ReviewTests(unittest.IsolatedAsyncioTestCase):
@@ -11,7 +12,7 @@ class ReviewTests(unittest.IsolatedAsyncioTestCase):
         self.backend.search.return_value = demo_rows()
         self.backend.download.return_value = "Blue Sky.flac"
         self.service = Service(self.backend, False)
-        self.client = TestClient(TestServer(make_app(self.service, "agent", "owner", True)))
+        self.client = TestClient(TestServer(make_app(self.service, "agent", "owner")))
         await self.client.start_server()
         self.owner = {"Authorization": "Bearer owner"}
         self.agent = {"Authorization": "Bearer agent"}
@@ -44,7 +45,7 @@ class ReviewTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((await self.client.get("/review/items", headers=h)).status, 401)
             self.assertEqual((await self.client.post("/review/downloads", headers=h, json={})).status, 401)
         with self.assertRaises(ValueError):
-            make_app(self.service, "agent", "agent", True)
+            make_app(self.service, "agent", "agent")
 
     async def test_manual_batch(self):
         first, second = await self.create(), await self.create(1)
@@ -79,10 +80,16 @@ class ReviewTests(unittest.IsolatedAsyncioTestCase):
         await self.service.download_task
         self.assertEqual(self.backend.download.await_count, 3)
 
-    async def test_disabled(self):
-        async with TestClient(TestServer(make_app(self.service,"agent","owner"))) as c:
-            r = await c.post("/review/downloads", headers=self.owner, json={"items":[]})
-            self.assertEqual(r.status, 403)
+    async def test_default_startup_without_console(self):
+        with patch("server.read_key", side_effect=["agent", "owner"]), \
+                patch("server.sys.stdin", None), patch("server.SlskSearcher") as factory:
+            factory.return_value.__aenter__.return_value = self.backend
+            app = await startup(SimpleNamespace(demo=False))
+            factory.assert_called_once_with(allow_download=True)
+            async with TestClient(TestServer(app)) as c:
+                r = await c.get("/review/items", headers=self.owner)
+                self.assertTrue((await r.json())["enabled"])
+                self.backend.download.assert_not_called()
 
     async def test_simulation(self):
         self.service.demo = True

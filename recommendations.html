@@ -469,7 +469,7 @@
           rows.length +
           " 筆 · " +
           size(rows.reduce((n, x) => n + x.size, 0));
-        $("go").disabled = !rows.length || !data.enabled;
+        $("go").disabled = !rows.length;
         $("go").textContent = data.demo ? "模擬下載" : "下載所選";
       }
       const states = {
@@ -506,13 +506,9 @@
         for (const k of ["inbox", "history"])
           $(k).classList.toggle("selected", k === tab);
         $("selectbar").hidden = $("actions").hidden =
-          history || !available.length || !data.enabled;
+          history || !available.length;
         $("mode").hidden = !data.demo;
-        $("notice").textContent =
-          (data.demo ? "模擬資料，不會下載實際檔案。 " : "") +
-          (!data.enabled
-            ? "目前只能查看。請使用 --allow-download 重新啟動後再搜尋。"
-            : "");
+        $("notice").textContent = data.demo ? "模擬資料，不會下載實際檔案。" : "";
         $("status").textContent =
           "更新於 " +
           new Date().toLocaleTimeString() +
@@ -537,7 +533,7 @@
             box = node("div", null, "content"),
             id = r.candidate_id,
             t = tracking.get(id);
-          if (!history && data.enabled && available.includes(r)) {
+          if (!history && available.includes(r)) {
             const check = node("input");
             check.type = "checkbox";
             check.checked = selected.has(r.revision);
