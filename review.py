@@ -1,8 +1,10 @@
 """Owner-only review endpoints, kept out of the Agent tool schema."""
 import asyncio
+import secrets
+from collections import deque
 from pathlib import Path
 from aiohttp import web
-from slsk_search_py38 import BASE, clean_stem, display, local_name, track_name
+from slsk_search_py38 import BASE, SourceWaiting, StopFailed, clean_stem, display, local_name, track_name
 
 
 async def review_page(request):
@@ -13,11 +15,58 @@ async def review_page(request):
         "frame-ancestors 'none'; form-action 'none'"})
 
 
+FINISHED = {"complete", "failed", "cancelled", "simulated"}
+RETRYABLE = {"failed", "cancelled"}
+START_WINDOW = 15
+
+
+def source_groups(row):
+    sources = row["approved"]
+    if row["strategy"] != "format":
+        return [sources]
+    groups = {}
+    for source in sources:
+        groups.setdefault(Path(source["file"]).suffix.lower(), []).append(source)
+    return list(groups.values())
+
+
 class Review:
     def __init__(self, service):
         self.service = service
         self.transfers = {}
-        self.queue = asyncio.Queue()
+        self.queue = deque()
+        self.deferred = deque()
+        self.running = None
+        self.current = None
+
+    async def control(self, request):
+        data = await request.json()
+        if not isinstance(data, dict) or data.get("action") not in ("cancel", "clear"):
+            raise web.HTTPBadRequest(text="請指定取消或清除")
+        ids = data.get("ids")
+        if not isinstance(ids, list) or not ids or not all(isinstance(i, str) for i in ids):
+            raise web.HTTPBadRequest(text="請指定下載編號")
+        # Apply only to the attempts visible at confirmation, never a later retry.
+        ids = set(ids)
+        count = 0
+        for tid, transfer in list(self.transfers.items()):
+            if transfer["download_id"] not in ids:
+                continue
+            if data["action"] == "clear":
+                if transfer["state"] not in FINISHED:
+                    continue
+                del self.transfers[tid]
+            elif transfer["state"] in FINISHED or transfer["state"] == "cancelling":
+                continue
+            elif transfer is self.current:
+                if self.running.done():
+                    continue
+                transfer.update(state="cancelling")
+                self.running.cancel()
+            else:
+                transfer.update(state="cancelled")
+            count += 1
+        return web.json_response({"affected": count})
 
     async def clear(self, request):
         ids = self.service.store.remove(await request.json())
@@ -48,6 +97,9 @@ class Review:
         items = data.get("items") if isinstance(data, dict) else None
         if not isinstance(items, list) or not 1 <= len(items) <= 50:
             raise web.HTTPBadRequest(text="請選取 1 到 50 筆")
+        strategy = data.get("strategy", "speed")
+        if strategy not in ("speed", "format", "order"):
+            raise web.HTTPBadRequest(text="無效的下載策略")
         start = data.get("start_number")
         if start is not None and (type(start) is not int or not 1 <= start <= 999):
             raise web.HTTPBadRequest(text="起始曲號須為 1 至 999 的整數")
@@ -55,9 +107,9 @@ class Review:
         staged = {}
         identities = set()
         for v in self.transfers.values():
-            if v["state"] != "failed":
+            if v["state"] not in RETRYABLE:
                 identities.add((v["user"], v["file"]))
-                if v["state"] in ("active", "queued", "starting"):
+                if v["state"] not in FINISHED:
                     identities.update((s["user"], s["file"]) for s in v["approved"])
         for item in items:
             cid = item.get("candidate_id") if isinstance(item, dict) else None
@@ -80,7 +132,7 @@ class Review:
                     raise web.HTTPConflict(text="同一分享者的相同檔案已選取、已排隊或已完成")
                 identities.add(key)
                 approved.append(source)
-            if tid in staged or (tid in self.transfers and self.transfers[tid]["state"] != "failed"):
+            if tid in staged or (tid in self.transfers and self.transfers[tid]["state"] not in RETRYABLE):
                 raise web.HTTPConflict(text="曲目已選取、已排隊或已完成")
             r = dict(r, **approved[0])
             number = None if start is None else start + len(staged)
@@ -91,39 +143,74 @@ class Review:
                 target = local_name(r["file"], number, stem)
             except ValueError as exc:
                 raise web.HTTPBadRequest(text=str(exc))
-            staged[tid] = dict(r, track=number, stem=stem, target=target, approved=approved, attempts=[])
+            staged[tid] = dict(r, track=number, stem=stem, target=target, approved=approved, attempts=[],
+                               strategy=strategy, download_id=secrets.token_hex(12))
         # No await between validation and enqueue. Keep the approved snapshot
         # even if a later recommendation changes or its search expires.
         for tid, r in staged.items():
             self.transfers[tid] = dict(r, state="queued", received=0, speed=0)
-            self.queue.put_nowait((tid, dict(r)))
+            self.queue.append((self.transfers[tid], r, source_groups(r), None))
         if not self.service.download_task or self.service.download_task.done():
             self.service.download_task = asyncio.create_task(self.drain())
         return web.json_response({"accepted": [r["candidate_id"] for r in staged.values()]}, status=202)
 
     async def drain(self):
-        while not self.queue.empty():
-            tid, row = self.queue.get_nowait()
-            transfer = self.transfers[tid]
+        # Give new tracks their short pass before any long retry.
+        while self.queue or self.deferred:
+            transfer, row, groups, retry = (self.queue or self.deferred).popleft()
+            if transfer["state"] == "cancelled":
+                continue
+            self.current = transfer
+            self.running = asyncio.create_task(self.run_group(transfer, row, groups, retry))
             try:
-                for source in row["approved"]:
-                    current = dict(row, **source)
-                    current["target"] = local_name(source["file"], row["track"], row["stem"])
-                    transfer.update(current)
-                    transfer.update(state="starting", received=0, speed=0, detail="",
-                                    transfer_size=source["size"], warning="")
-                    try:
-                        await self.attempt(current, transfer)
-                        break
-                    except Exception as exc:
-                        reason = display(str(exc)) or type(exc).__name__
-                        transfer["attempts"].append(source["user"] + " · " + reason)
-                else:
-                    transfer.update(state="failed", error="所有已確認的來源都失敗了")
+                await self.running
+            except asyncio.CancelledError:
+                if transfer["state"] != "cancelling":
+                    raise
+                transfer.update(state="cancelled", speed=0)
             finally:
-                self.queue.task_done()
+                self.current = self.running = None
 
-    async def attempt(self, row, transfer):
+    async def run_group(self, transfer, row, groups, retry):
+        quick = retry is None and row["strategy"] != "order"
+        waiting = []
+        for source in (retry or groups[0]):
+            current = dict(row, **source)
+            current["target"] = local_name(source["file"], row["track"], row["stem"])
+            transfer.update(current)
+            transfer.update(state="starting", received=0, speed=0, detail="",
+                            transfer_size=source["size"], warning="", quick=quick)
+            try:
+                await self.attempt(current, transfer, quick)
+                return
+            except StopFailed as exc:
+                transfer.update(state="failed", error=str(exc))
+                return
+            except SourceWaiting as exc:
+                # Prefer a reported queue position, then search-time estimates.
+                estimate = source.get("queue_size")
+                key = (not bool(exc.place), exc.place or (estimate if estimate is not None else float("inf")))
+                if quick:
+                    waiting.append((key, source))
+                reason = str(exc) + ("，先略過" if quick else "")
+            except Exception as exc:
+                reason = display(str(exc)) or type(exc).__name__
+            if transfer["state"] == "cancelling":
+                transfer.update(state="cancelled", speed=0)
+                return
+            transfer["attempts"].append(source["user"] + " · " + reason)
+
+        if waiting:
+            candidates = [s for _, s in sorted(waiting, key=lambda pair: pair[0])]
+            transfer.update(state="deferred", detail="等待第二輪", speed=0)
+            self.deferred.append((transfer, row, groups, candidates))
+        elif len(groups) > 1:
+            transfer.update(state="queued", detail="改試下一種格式")
+            self.queue.append((transfer, row, groups[1:], None))
+        else:
+            transfer.update(state="failed", error="所有已確認的來源都失敗了")
+
+    async def attempt(self, row, transfer, quick):
         def update(p):
             transfer.update(state="active", detail=p.state, received=p.received, speed=p.speed,
                             transfer_size=p.total, warning=p.warning)
@@ -134,5 +221,6 @@ class Review:
             transfer.update(state="simulated")
         else:
             path = await self.service.client.download(row, on_progress=update,
-                                                      track=row["track"], stem=row["stem"])
+                                                      track=row["track"], stem=row["stem"],
+                                                      start_timeout=START_WINDOW if quick else None)
             transfer.update(state="complete", received=transfer["transfer_size"], saved=Path(path).name)

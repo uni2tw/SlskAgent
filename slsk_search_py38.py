@@ -104,6 +104,34 @@ class Progress:
     warning: str = ""
 
 
+class StopFailed(Exception):
+    """Do not start a fallback if the old transfer could still be running."""
+
+
+class SourceWaiting(Exception):
+    """A short start window expired without receiving audio."""
+    def __init__(self, place=None):
+        self.place = place
+        super().__init__(f"排隊第 {place} 位" if place else "尚未開始傳輸")
+
+
+async def stop_transfer(manager, transfer, position):
+    if position is not None:
+        position.cancel()
+        await asyncio.gather(position, return_exceptions=True)
+    if transfer is None:
+        return
+    # In aioslsk 1.3.2 abort() alone doesn't cancel pending queue/handshake tasks.
+    if transfer.is_finalized():
+        return
+    if transfer.state.VALUE.name in ("QUEUED", "INITIALIZING", "INCOMPLETE"):
+        tasks = transfer.cancel_tasks()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+    if not transfer.is_finalized():
+        await manager.abort(transfer)
+
+
 def verify_size(path, advertised, expected, received):
     """Use the live transfer for verification. Search listings may be stale."""
     actual = path.stat().st_size
@@ -169,16 +197,26 @@ class SlskSearcher:
                     free_slots=r.has_free_slots, speed=r.avg_speed, queue_size=r.queue_size)
         return sorted(unique.values(), key=lambda x: -x["size"])
 
-    async def download(self, item, *, timeout=1800, on_progress=None, track=None, stem=None):
+    async def download(self, item, *, timeout=1800, on_progress=None, track=None, stem=None,
+                       start_timeout=None):
         """Download one audio result. on_progress is a synchronous callback."""
         if self.allow_download is not True:
             raise PermissionError("下載未開啟，請設定 allow_download=True")
         validate(item)
         seconds = positive(timeout)
+        window = positive(start_timeout) if start_timeout is not None else None
         async with self._lock:
             self.directory.mkdir(parents=True, exist_ok=True)
             manager = self.client.transfers
             t = None
+            position = None
+            loop = asyncio.get_running_loop()
+            # The manager reuses completed transfers. Detach the old path before
+            # requeueing so aborting this attempt cannot delete the previous file.
+            for old in manager.get_downloads() if hasattr(manager, "get_downloads") else ():
+                if (old.username == item["user"] and old.remote_path == item["file"]
+                        and old.state.VALUE.name == "COMPLETE"):
+                    old.reset_progress()
             rule = None
             if track is not None or stem is not None:
                 rule = LocalName(item["file"], track, stem)
@@ -186,7 +224,13 @@ class SlskSearcher:
                 self.client.shares.naming_strategies.insert(1, rule)
             try:
                 async with async_timeout.timeout(seconds):
-                    t = await manager.download(item["user"], item["file"])
+                    started = loop.time()
+                    pending = asyncio.create_task(manager.download(item["user"], item["file"]))
+                    try:
+                        t = await asyncio.shield(pending)
+                    except asyncio.CancelledError:
+                        t = await pending
+                        raise
                     while True:
                         state = t.state.VALUE.name
                         if t.is_finalized():
@@ -198,15 +242,33 @@ class SlskSearcher:
                                 on_progress(Progress(state, t.bytes_transfered, t.filesize,
                                                      t.get_speed(), warning))
                             return path
+                        if t.bytes_transfered:
+                            window = None
+                        if window is not None:
+                            place = t.place_in_queue if state == "QUEUED" else None
+                            if (place and place > 0) or loop.time() - started >= window:
+                                raise SourceWaiting(place)
+                            if (state == "QUEUED" and t.remotely_queued and position is None
+                                    and loop.time() - started >= 1):
+                                position = asyncio.create_task(manager.request_place_in_queue(t))
                         if on_progress:
                             on_progress(Progress(state, t.bytes_transfered,
                                                  t.filesize or item["size"], t.get_speed()))
-                        await asyncio.sleep(0.5)
+                        await asyncio.sleep(min(.5, window or .5))
             finally:
-                if rule is not None:
-                    self.client.shares.naming_strategies.remove(rule)
-                if t is not None and not t.is_finalized():
-                    await manager.abort(t)
+                try:
+                    if position is not None or (t is not None and not t.is_finalized()):
+                        cleanup = asyncio.create_task(stop_transfer(manager, t, position))
+                        try:
+                            await asyncio.shield(cleanup)
+                        except asyncio.CancelledError:
+                            await cleanup
+                            raise
+                except Exception as exc:
+                    raise StopFailed("無法確認前一筆已中斷，停止切換來源") from exc
+                finally:
+                    if rule is not None:
+                        self.client.shares.naming_strategies.remove(rule)
 
 
 def save(base, results):

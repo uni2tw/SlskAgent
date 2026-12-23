@@ -7,6 +7,61 @@ from slsk_search_py38 import SlskSearcher, SoulSeekClient, Path, save, asyncio, 
 
 
 class Tests(unittest.IsolatedAsyncioTestCase):
+    async def test_abort_active_transfer(self):
+        self.s.allow_download = True
+        task = asyncio.create_task(self.s.download(self.row, start_timeout=15))
+        await asyncio.sleep(.03)
+        transfer = self.manager.transfers[0]
+        await transfer.state.initialize()
+        await self.manager._prepare_download_path(transfer)
+        await transfer.state.start_transferring()
+        path = Path(transfer.local_path)
+        path.write_bytes(b"a")
+        transfer.bytes_transfered = 1
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await asyncio.wait_for(task, 2)
+        self.assertEqual(transfer.state.VALUE.name, "ABORTED")
+        self.assertFalse(path.exists())
+
+    async def test_abort_requeued_preserves_completed_file(self):
+        from slsk_search_py38 import SourceWaiting
+        await self.transfer(False)
+        transfer = self.manager.transfers[0]
+        previous = Path(transfer.local_path)
+        with self.assertRaises(SourceWaiting):
+            await self.s.download(self.row, start_timeout=.02)
+        self.assertEqual(previous.read_bytes(), b"abc")
+        self.assertEqual(transfer.state.VALUE.name, "ABORTED")
+
+    async def test_initial_bytes_keep_transfer_alive(self):
+        self.s.allow_download = True
+        task = asyncio.create_task(self.s.download(self.row, start_timeout=.1, timeout=2))
+        await asyncio.sleep(.03)
+        t = self.manager.transfers[0]
+        await t.state.initialize()
+        await self.manager._prepare_download_path(t)
+        await t.state.start_transferring()
+        t.bytes_transfered = 1
+        await asyncio.sleep(.2)
+        self.assertFalse(task.done())
+        Path(t.local_path).write_bytes(b"abc")
+        t.bytes_transfered = t.filesize = 3
+        await t.state.complete()
+        self.assertEqual((await task).read_bytes(), b"abc")
+
+    async def test_remote_position(self):
+        from slsk_search_py38 import SourceWaiting
+        self.s.allow_download = True
+        task = asyncio.create_task(self.s.download(self.row, start_timeout=15))
+        await asyncio.sleep(.03)
+        t = self.manager.transfers[0]
+        t.place_in_queue = 5
+        with self.assertRaises(SourceWaiting) as err:
+            await asyncio.wait_for(task, 2)
+        self.assertEqual(err.exception.place, 5)
+        self.assertEqual(t.state.VALUE.name, "ABORTED")
+
     async def asyncSetUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)

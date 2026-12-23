@@ -292,7 +292,7 @@ def make_app(service, token, owner_token=None, db_path=":memory:"):
         raise ValueError("owner.token must differ from agent.token")
     store = service.store = Store(db_path, owner_token, service.demo)
     review = Review(service)
-    owner_handlers = (review.listing, review.approve, review.clear, store.login, store.logout)
+    owner_handlers = (review.listing, review.approve, review.control, review.clear, store.login, store.logout)
 
     @web.middleware
     async def guard(request, handler):
@@ -310,7 +310,7 @@ def make_app(service, token, owner_token=None, db_path=":memory:"):
                 raise web.HTTPUnsupportedMediaType(text="Use application/json")
             if request.path.startswith(("/playlists", "/tracks/")):
                 request = request.clone(client_max_size=1048576)
-            if handler == review.approve:
+            if handler in (review.approve, review.control):
                 # Up to 50 approved names, including JSON-escaped Unicode.
                 request = request.clone(client_max_size=65536)
             return await handler(request)
@@ -329,6 +329,7 @@ def make_app(service, token, owner_token=None, db_path=":memory:"):
                     web.post("/review/session", store.login),
                     web.post("/review/logout", store.logout),
                     web.post("/review/clear", review.clear),
+                    web.post("/review/downloads/control", review.control),
                     web.post("/review/downloads", review.approve)])
     app.add_routes([web.post("/searches", service.start),
                     web.get("/searches/{sid}", service.results),

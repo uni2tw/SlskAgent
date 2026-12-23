@@ -1,3 +1,4 @@
+import asyncio
 import json
 import sqlite3
 import tempfile
@@ -10,6 +11,109 @@ from server import Service, demo_rows, make_app
 
 
 class PlaylistTests(unittest.IsolatedAsyncioTestCase):
+    async def batch(self, strategy="speed", second=True):
+        await self.create()
+        candidates = await self.search()
+        # Two preferred FLAC peers and one MP3, followed by a separate track.
+        flacs = [c for c in candidates if self.service.job(c["candidate_id"][:12])["rows"][
+            c["candidate_id"]]["file"].endswith(".flac")]
+        mp3 = next(c for c in candidates if c not in flacs)
+        groups = [[flacs[0], mp3, flacs[1]]]
+        if second:
+            groups.append([flacs[2]])
+        items = []
+        for path, group in zip(self.tracks, groups):
+            row = await self.call("POST", path+"/recommendations", dict(recommendations=group))
+            items.append(dict(revision=row["revision"], candidate_id=group[0]["candidate_id"],
+                              fallback_ids=[c["candidate_id"] for c in group[1:]]))
+        self.body = dict(items=items, strategy=strategy, start_number=4)
+        await self.call("POST", "/review/downloads", self.body, 202)
+        return [c["candidate_id"] for group in groups for c in group]
+
+    async def transfers(self):
+        return (await self.call("GET", "/review/items"))["transfers"]
+
+    async def control(self, action, rows, **kw):
+        body = dict(action=action, ids=[r["download_id"] for r in rows])
+        return await self.call("POST", "/review/downloads/control", body, **kw)
+
+    async def test_short_pass_and_retry(self):
+        from slsk_search_py38 import SourceWaiting
+        self.backend.download.side_effect = [SourceWaiting(25), SourceWaiting(4),
+                                             SourceWaiting(), "next.flac", "first.mp3"]
+        ids = await self.batch()
+        await self.service.download_task
+        calls = self.backend.download.await_args_list
+        self.assertEqual([c.args[0]["candidate_id"] for c in calls], ids + [ids[1]])
+        self.assertEqual([c.kwargs["start_timeout"] for c in calls], [15]*4 + [None])
+        self.assertEqual([c.kwargs["track"] for c in calls], [4, 4, 4, 5, 4])
+        self.assertEqual([t["state"] for t in await self.transfers()], ["complete"]*2)
+
+    async def test_format_preference(self):
+        from slsk_search_py38 import SourceWaiting
+        self.backend.download.side_effect = [SourceWaiting(1), IOError("offline"),
+                                             IOError("failed"), "last.mp3"]
+        ids = await self.batch("format", False)
+        await self.service.download_task
+        calls = self.backend.download.await_args_list
+        self.assertEqual([c.args[0]["candidate_id"] for c in calls], [ids[0], ids[2], ids[0], ids[1]])
+        self.assertEqual([c.kwargs["start_timeout"] for c in calls], [15, 15, None, 15])
+
+    async def test_order_strategy(self):
+        self.backend.download.side_effect = [IOError("offline"), "ok.mp3"]
+        await self.batch("order", False)
+        await self.service.download_task
+        self.assertEqual([c.kwargs["start_timeout"] for c in self.backend.download.await_args_list],
+                         [None, None])
+
+    async def test_cancel_and_clear(self):
+        entered = asyncio.Event()
+
+        async def hold(row, **kw):
+            if kw["track"] == 4:
+                entered.set()
+                await asyncio.Event().wait()
+            return "ok.flac"
+
+        self.backend.download.side_effect = hold
+        await self.batch()
+        await asyncio.wait_for(entered.wait(), 1)
+        rows = await self.transfers()
+        await self.control("cancel", rows, key="agent", status=401)
+        self.assertEqual((await self.control("clear", rows))["affected"], 0)
+        await self.control("cancel", rows[:1])
+        await asyncio.wait_for(self.service.download_task, 1)
+        self.assertEqual(self.backend.download.await_count, 2)
+        self.assertEqual([t["state"] for t in await self.transfers()], ["cancelled", "complete"])
+        await self.control("clear", rows)
+        self.assertFalse(await self.transfers())
+        self.assertEqual(len((await self.call("GET", self.pl))["tracks"]), 3)
+        self.backend.download.side_effect = None
+        self.backend.download.return_value = "again.flac"
+        await self.call("POST", "/review/downloads", self.body, 202)
+        await self.service.download_task
+        self.assertEqual((await self.control("clear", rows))["affected"], 0)
+
+    async def test_cancel_all_deferred(self):
+        from slsk_search_py38 import SourceWaiting
+        entered = asyncio.Event()
+
+        async def hold(row, **kw):
+            if kw["track"] == 4:
+                raise SourceWaiting(2)
+            entered.set()
+            await asyncio.Event().wait()
+
+        self.backend.download.side_effect = hold
+        await self.batch()
+        await asyncio.wait_for(entered.wait(), 1)
+        rows = await self.transfers()
+        self.assertEqual(rows[0]["state"], "deferred")
+        await self.control("cancel", rows)
+        await asyncio.wait_for(self.service.download_task, 1)
+        self.assertEqual([t["state"] for t in await self.transfers()], ["cancelled"]*2)
+        self.assertEqual(self.backend.download.await_count, 4)
+
     async def asyncSetUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
