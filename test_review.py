@@ -59,6 +59,24 @@ class ReviewTests(unittest.IsolatedAsyncioTestCase):
         await self.service.download_task
         self.assertEqual(self.backend.download.await_count, 50)
 
+    async def test_complete_with_search_size_warning(self):
+        from slsk_search_py38 import Progress
+
+        async def download(row, on_progress, **kwargs):
+            on_progress(Progress("COMPLETE", 123, 123, 0, "大小與搜尋紀錄不同"))
+            return "song.flac"
+
+        self.backend.download.side_effect = download
+        row = await self.create()
+        self.assertEqual(await self.submit(row), 202)
+        await self.service.download_task
+        transfer = (await self.listing())["transfers"][0]
+        self.assertEqual(transfer["state"], "complete")
+        self.assertEqual(transfer["received"], 123)
+        self.assertEqual(transfer["saved"], "song.flac")
+        self.assertEqual(transfer["warning"], "大小與搜尋紀錄不同")
+        self.assertEqual(await self.submit(row), 409)
+
     async def test_track_order(self):
         first, second = await self.create(), await self.create(1)
         items = [dict(candidate_id=r["candidate_id"], revision=r["revision"])
@@ -82,7 +100,7 @@ class ReviewTests(unittest.IsolatedAsyncioTestCase):
             local = searcher.directory / name
             with local.open("xb") as f:
                 f.write(b"test")
-            return SimpleNamespace(local_path=local, is_finalized=lambda: True,
+            return SimpleNamespace(local_path=local, filesize=4, bytes_transfered=4, is_finalized=lambda: True,
                                    state=SimpleNamespace(VALUE=SimpleNamespace(name="COMPLETE")))
         searcher.client = SimpleNamespace(shares=SimpleNamespace(naming_strategies=rules),
                                           transfers=SimpleNamespace(download=download))

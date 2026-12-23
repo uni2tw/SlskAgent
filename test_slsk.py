@@ -53,7 +53,8 @@ class Tests(unittest.IsolatedAsyncioTestCase):
             await self.s.download(self.row, timeout=.05)
         self.assertEqual(self.manager.transfers[0].state.VALUE.name, "ABORTED")
 
-    async def transfer(self, fail):
+    async def transfer(self, fail, advertised=3):
+        self.row["size"] = advertised
         self.s.allow_download = True
         seen = []
         task = asyncio.create_task(self.s.download(self.row, timeout=3, on_progress=seen.append))
@@ -74,6 +75,24 @@ class Tests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(path.read_bytes(), b"abc")
             self.assertEqual(path.parent, self.s.directory)
             self.assertEqual(seen[-1].state, "COMPLETE")
+
+            return seen[-1].warning
+
+    async def test_stale_listing(self):
+        self.assertIn("大小與搜尋紀錄不同", await self.transfer(False, advertised=2))
+
+    async def test_size_checks(self):
+        from slsk_search_py38 import verify_size
+        path = self.base / "file.flac"
+        path.write_bytes(b"abc")
+        self.assertEqual(verify_size(path, 3, 3, 3), "")
+        self.assertIn("搜尋 4", verify_size(path, 4, 3, 3))
+        for expected, received in [(4, 4), (2, 2), (3, 2), (None, 3)]:
+            with self.assertRaisesRegex(IOError, "本機 3 bytes"):
+                verify_size(path, 3, expected, received)
+        path.write_bytes(b"")
+        with self.assertRaises(IOError):
+            verify_size(path, 0, 0, 0)
 
     async def test_success(self):
         await self.transfer(False)

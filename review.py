@@ -83,7 +83,8 @@ class Review:
             t = self.transfers[cid]
             t["state"] = "starting"
             def update(p):
-                t.update(state="active", detail=p.state, received=p.received, speed=p.speed)
+                t.update(state="active", detail=p.state, received=p.received, speed=p.speed,
+                         transfer_size=p.total, warning=p.warning)
             try:
                 if self.service.demo:
                     for step in range(1, 7):
@@ -92,7 +93,7 @@ class Review:
                     t.update(state="simulated")
                 else:
                     path = await self.service.client.download(row, on_progress=update, track=row["track"], stem=row["stem"])
-                    t.update(state="complete", received=row["size"], saved=Path(path).name)
+                    t.update(state="complete", received=t.get("transfer_size", row["size"]), saved=Path(path).name)
             except Exception as exc:
                 t.update(state="failed", error=display(str(exc)) or type(exc).__name__)
             finally:

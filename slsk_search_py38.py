@@ -101,6 +101,19 @@ class Progress:
     received: int
     total: int
     speed: float
+    warning: str = ""
+
+
+def verify_size(path, advertised, expected, received):
+    """Use the live transfer for verification. Search listings may be stale."""
+    actual = path.stat().st_size
+    details = (f"搜尋 {advertised}、傳輸宣告 {expected}、已接收 {received}、"
+               f"本機 {actual} bytes")
+    if not actual or actual != expected or actual != received:
+        raise IOError(f"無法確認下載大小（{details}），請檢查 {path}")
+    if advertised != actual:
+        return f"下載完成，大小與搜尋紀錄不同（{details}）。請確認音檔內容。"
+    return ""
 
 
 class SlskSearcher:
@@ -176,16 +189,18 @@ class SlskSearcher:
                     t = await manager.download(item["user"], item["file"])
                     while True:
                         state = t.state.VALUE.name
-                        if on_progress:
-                            on_progress(Progress(state, t.bytes_transfered,
-                                                 t.filesize or item["size"], t.get_speed()))
                         if t.is_finalized():
                             if state != "COMPLETE":
                                 raise RuntimeError(t.fail_reason or state)
                             path = Path(t.local_path)
-                            if path.stat().st_size != item["size"]:
-                                raise IOError("檔案大小與搜尋結果不符，請檢查 " + str(path))
+                            warning = verify_size(path, item["size"], t.filesize, t.bytes_transfered)
+                            if on_progress:
+                                on_progress(Progress(state, t.bytes_transfered, t.filesize,
+                                                     t.get_speed(), warning))
                             return path
+                        if on_progress:
+                            on_progress(Progress(state, t.bytes_transfered,
+                                                 t.filesize or item["size"], t.get_speed()))
                         await asyncio.sleep(0.5)
             finally:
                 if rule is not None:
@@ -218,6 +233,9 @@ def progress(p):
     percent = f"{100*p.received/p.total:.1f}%" if p.total else "?"
     print(f"\r{p.state:14} {percent:>7} {p.received/1048576:.2f} / "
           f"{p.total/1048576:.2f} MiB  {p.speed/1024:.1f} KiB/s     ", end="", flush=True)
+
+    if p.warning:
+        print("\n注意", p.warning)
 
 
 async def run(args):
