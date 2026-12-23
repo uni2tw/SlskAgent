@@ -76,3 +76,23 @@ class API(unittest.IsolatedAsyncioTestCase):
         self.s.console("YES")
         self.backend.download.assert_not_called()
         self.backend.search.assert_not_called()
+
+    async def test_swagger_pages(self):
+        for path, prefix in [("/docs", "./"), ("/docs/", "../")]:
+            r = await self.http.get(path)
+            self.assertEqual(r.status, 200)
+            self.assertIn(prefix + "docs/init.js", await r.text())
+        for asset in ("init.js", "swagger-ui.css", "swagger-ui-bundle.js"):
+            response = await self.http.get("/docs/" + asset)
+            self.assertEqual(response.status, 200)
+            self.assertTrue(await response.read())
+
+    async def test_public_spec_private_operations(self):
+        spec = await (await self.http.get("/openapi.json")).json()
+        self.assertEqual(spec["servers"][0]["url"], "./")
+        self.assertEqual(spec["security"], [{"bearerAuth": []}])
+        self.assertEqual(spec["components"]["securitySchemes"]["bearerAuth"]["scheme"], "bearer")
+        for path, operations in spec["paths"].items():
+            for method in operations:
+                r = await self.http.request(method, path.replace("{sid}", "test"), json={})
+                self.assertEqual(r.status, 401)

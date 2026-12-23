@@ -2,7 +2,8 @@
   "openapi": "3.0.3",
   "info": {
     "title": "SlskAgent",
-    "version": "1.0.0"
+    "version": "1.0.0",
+    "description": "按 Authorize 貼上 Token 本身，無須加 Bearer。先 POST 搜尋，再將 search_id 填入 GET 的 sid。推薦不會啟動下載。"
   },
   "servers": [
     {
@@ -190,10 +191,17 @@
                   "query"
                 ],
                 "additionalProperties": false
+              },
+              "example": {
+                "query": "Sample Band Blue Sky",
+                "artist": "Sample Band",
+                "title": "Blue Sky",
+                "limit": 10
               }
             }
           }
-        }
+        },
+        "summary": "建立搜尋"
       }
     },
     "/searches/{sid}": {
@@ -354,7 +362,8 @@
               "type": "string"
             }
           }
-        ]
+        ],
+        "summary": "查詢候選檔案與推薦"
       }
     },
     "/searches/{sid}/recommendation": {
@@ -434,10 +443,15 @@
                   "reason"
                 ],
                 "additionalProperties": false
+              },
+              "example": {
+                "candidate_id": "REPLACE_WITH_CANDIDATE_ID",
+                "reason": "歌手與曲名相符"
               }
             }
           }
-        }
+        },
+        "summary": "記錄推薦（不下載）"
       }
     }
   },

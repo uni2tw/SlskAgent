@@ -2,7 +2,7 @@
 
 SlskAgent 是給 MuseAI 等 Agent 使用的本機 Soulseek 搜尋服務。你用自然語言描述想找的音檔，Agent 透過 REST API 搜尋、比較版本並提出建議。**最後由你在伺服器視窗確認是否下載。**
 
-[離線試跑](#demo) · [MuseAI 串接方式](#muse) · [REST API](#api) · [正式使用](#live) · [測試與限制](#tests)
+[Swagger UI](#swagger) · [離線試跑](#demo) · [MuseAI 串接方式](#muse) · [REST API](#api) · [正式使用](#live) · [測試與限制](#tests)
 
 ## 目前做到了什麼
 
@@ -45,6 +45,19 @@ py -3.8 agent.py recommend SID CID "歌手、曲名與指定的 Live 版本相�
 
 第一個視窗會顯示建議。輸入完整候選編號，按 Enter 預覽，再輸入 `YES` 模擬確認或 `NO` 取消。用 Ctrl+C 停止服務。
 
+<a id="swagger"></a>
+## 用 Swagger UI 測試 API
+
+已有舊版環境時，先重新執行 `.\.venv\Scripts\python.exe -m pip install -r requirements.txt`，再重啟服務。可以先用 `server.py --demo`，不需要 Soulseek 帳號。
+
+1. 用瀏覽器開啟 `{BASE_URL}/docs`。若 Nginx 掛在 `/slsk/`，例如 `https://example.org/slsk/docs`。本機直連可在啟動時顯示的服務網址後加上 `/docs`。
+2. 按 **Authorize**，在 **bearerAuth** 的 Value 貼上 `agent.token` 檔案中的值。**只貼 Token 本身**，Swagger UI 會自動加上 `Bearer `。按 **Authorize** 再按 **Close**。
+3. 展開 **POST /searches**，按 **Try it out**。保留預填的示範 JSON，按 **Execute**。從 202 的 Response body 複製 `search_id`，不含引號。
+4. 展開 **GET /searches/{sid}**，按 **Try it out**，將剛才的編號貼入 `sid` 後按 **Execute**。若仍是 `searching`，稍後再按 **Execute**。示範模式完成後可看到四筆候選。
+5. 選用 **POST /searches/{sid}/recommendation**。沿用同一個 `sid`，將範例中的 `REPLACE_WITH_CANDIDATE_ID` 換成該次搜尋的完整候選編號，修改理由並執行。再查一次 GET 即可看到 `recommendation`。此操作不會下載檔案。
+
+`/docs`、其靜態資源與 `/openapi.json` 可匿名讀取。三個業務 API 都需要 Token。文件資源由本機套件提供，無須連到 CDN。重新整理後需重新授權。請勿分享含 Authorization 標頭的畫面或 curl 範例。若文件僅限私人使用，請在 Nginx 一併限制整個服務路徑的存取。
+
 <a id="muse"></a>
 ## MuseAI 串接方式
 
@@ -57,7 +70,7 @@ py -3.8 agent.py recommend SID CID "歌手、曲名與指定的 Live 版本相�
 
 若 Nginx 對外提供 `https://example.org/slsk`，建立搜尋的完整網址就是 `https://example.org/slsk/searches`。Nginx 轉送給 Python 時需移除 `/slsk` 前綴，保留 `Authorization` 標頭。實際部署可改用其他網域或路徑。
 
-- **OpenAPI** — 匯入 [openapi.json](openapi.json)，將工具的伺服器網址設成實際的 `BASE_URL`。規格使用相對網址 `./`。若從 GitHub 或本機檔案匯入，請先覆寫伺服器網址再設定金鑰。若工具不支援覆寫，請先修改匯入副本的 `servers[0].url`。
+- **OpenAPI** — 匯入線上規格 `{BASE_URL}/openapi.json` 或 [openapi.json](openapi.json)，將工具的伺服器網址設成實際的 `BASE_URL`。規格使用相對網址 `./`。若從 GitHub 或本機檔案匯入，請先覆寫伺服器網址再設定金鑰。若工具不支援覆寫，請先修改匯入副本的 `servers[0].url`。
 - **HTTP** — 將下表路徑直接接在 `{BASE_URL}` 後。可參閱 [呼叫範例](AGENT_PROMPT.md)。
 - **本機 CLI** — [agent.py](agent.py) 直接連同一台電腦上的預設服務並讀取本機金鑰。透過 Nginx 串接時請使用 HTTP 或 OpenAPI。
 
@@ -152,7 +165,7 @@ $r.candidates | Format-Table candidate_id,filename,text_score,extra_versions
 .\.venv\Scripts\python.exe -m unittest -v
 ```
 
-已在 Linux、CPython 3.8.20 通過 14 項離線測試。[API 測試](test_api.py) 涵蓋驗證、版本排序、空結果、編號歸屬、過期與人工確認。[底層測試](test_slsk.py) 涵蓋搜尋、選檔、下載開關、完成、失敗和逾時。測試模擬 P2P 連線，尚未驗證 Windows 7 搭配 Python 3.8.9、實際 Soulseek 傳輸或 MuseAI 端到端串接。
+已在 Linux、CPython 3.8.20 通過 16 項離線測試。[API 測試](test_api.py) 涵蓋驗證、版本排序、空結果、編號歸屬、過期與人工確認。[底層測試](test_slsk.py) 涵蓋搜尋、選檔、下載開關、完成、失敗和逾時。測試模擬 P2P 連線，尚未驗證 Windows 7 搭配 Python 3.8.9、實際 Soulseek 傳輸或 MuseAI 端到端串接。
 
 | 情況 | 處理方式 |
 | --- | --- |

@@ -9,7 +9,8 @@ import threading
 import time
 import unicodedata
 from difflib import SequenceMatcher
-from pathlib import PureWindowsPath
+from pathlib import Path, PureWindowsPath
+from swagger_ui_bundle import swagger_ui_path
 
 from aiohttp import web
 from slsk_search_py38 import BASE, AUDIO, SlskSearcher, display, validate, progress
@@ -208,9 +209,64 @@ class Service:
         await asyncio.gather(*tasks, return_exceptions=True)
 
 
+# Public documentation only. Keep API authentication independent of the URL prefix.
+DOCS_HTML = """<!doctype html>
+<html lang="zh-Hant"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>SlskAgent · Swagger UI</title>
+<link rel="stylesheet" href="{prefix}docs/swagger-ui.css">
+</head><body style="margin:0">
+<div id="swagger-ui"></div>
+<script src="{prefix}docs/swagger-ui-bundle.js"></script>
+<script src="{prefix}docs/init.js"></script>
+</body></html>"""
+
+DOCS_INIT = """
+const root = new URL(window.location.href);
+root.search = root.hash = "";
+root.pathname = root.pathname.replace(/docs\\/?$/, "");
+SwaggerUIBundle({
+  dom_id: "#swagger-ui",
+  url: new URL("openapi.json", root).href,
+  validatorUrl: null,
+  persistAuthorization: false,
+  queryConfigEnabled: false,
+  supportedSubmitMethods: ["get", "post"],
+  requestInterceptor: function (req) {
+    const target = new URL(req.url, root);
+    if (target.origin !== root.origin || !target.pathname.startsWith(root.pathname)) {
+      throw new Error("Unexpected API destination");
+    }
+    return req;
+  }
+});
+"""
+
+
+async def documentation(request):
+    headers = {"X-Content-Type-Options": "nosniff", "Cache-Control": "no-store"}
+    if request.path == "/openapi.json":
+        return web.Response(body=(BASE / "openapi.json").read_bytes(),
+                            content_type="application/json", headers=headers)
+    if request.path in ("/docs", "/docs/"):
+        headers["Content-Security-Policy"] = (
+            "default-src 'self'; connect-src 'self'; style-src 'self' 'unsafe-inline'; "
+            "img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'")
+        prefix = "../" if request.path.endswith("/") else "./"
+        return web.Response(text=DOCS_HTML.format(prefix=prefix),
+                            content_type="text/html", headers=headers)
+    if request.path == "/docs/init.js":
+        return web.Response(text=DOCS_INIT, content_type="application/javascript", headers=headers)
+    # Only two explicitly registered filenames are served from the installed wheel.
+    return web.FileResponse(Path(swagger_ui_path) / request.path.rsplit("/", 1)[-1],
+                            headers=headers)
+
+
 def make_app(service, token):
     @web.middleware
     async def guard(request, handler):
+        if handler is documentation:
+            return await handler(request)
         supplied = request.headers.get("Authorization", "")
         try:
             if not secrets.compare_digest(supplied.encode(), ("Bearer " + token).encode()):
@@ -223,6 +279,9 @@ def make_app(service, token):
         except (ValueError, UnicodeError):
             return web.json_response({"error": "Invalid JSON"}, status=400)
     app = web.Application(middlewares=[guard], client_max_size=8192)
+    for path in ("/docs", "/docs/", "/docs/init.js", "/docs/swagger-ui.css",
+                 "/docs/swagger-ui-bundle.js", "/openapi.json"):
+        app.router.add_get(path, documentation)
     app.add_routes([web.post("/searches", service.start),
                     web.get("/searches/{sid}", service.results),
                     web.post("/searches/{sid}/recommendation", service.recommend)])
