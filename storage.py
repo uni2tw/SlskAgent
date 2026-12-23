@@ -7,6 +7,7 @@ import sqlite3
 import time
 
 from aiohttp import web
+from playlists import legacy, migrate, write
 
 MAX_AGE = 30 * 86400
 
@@ -26,6 +27,8 @@ class Store:
             );
         """)
 
+        migrate(self.db)
+
     async def close(self, app):
         self.db.close()
 
@@ -35,26 +38,46 @@ class Store:
         row = dict(search_id=pub["search_id"], query=pub["query"], revision=revision,
                    created_at=int(time.time()), **rec, **(job["rows"][cid] if cid else {}))
         with self.db:
-            self.db.execute("INSERT OR REPLACE INTO recommendations(sid,revision,payload) VALUES(?,?,?)",
-                            (row["search_id"], revision, json.dumps(row, ensure_ascii=False)))
+            row.update(title=pub.get("title"), artist=pub.get("artist", ""))
+            write(self.db, legacy(self.db, row))
+
+    def playlists(self):
+        result = {pid: dict(playlist_id=pid, name=name, total=0, missing=0)
+                  for pid, name in self.db.execute("SELECT pid,name FROM playlists ORDER BY rowid DESC")}
+        for row in self.items():
+            info = result[row["playlist_id"]]
+            info["total"] += 1
+            info["missing"] += not row["sources"]
+        return list(result.values())
 
     def items(self):
         for payload, in self.db.execute("SELECT payload FROM recommendations ORDER BY id DESC"):
             yield json.loads(payload)
 
     def snapshot(self):
-        return hashlib.sha256("".join(r[0] for r in self.db.execute(
-            "SELECT revision FROM recommendations ORDER BY id")).encode()).hexdigest()
+        revisions = list(self.db.execute("SELECT revision FROM recommendations ORDER BY id"))
+        names = list(self.db.execute("SELECT pid,name FROM playlists ORDER BY pid"))
+        return hashlib.sha256(json.dumps([revisions, names]).encode()).hexdigest()
 
     def remove(self, data):
         if not isinstance(data, dict):
             raise web.HTTPBadRequest(text="請指定要清除的項目")
         with self.db:
-            if set(data) == {"snapshot"}:
+            if set(data) == {"snapshot", "playlist_id"}:
+                if self.snapshot() != data["snapshot"]:
+                    raise web.HTTPConflict(text="歌單已變更，請重新確認")
+                pid = data["playlist_id"]
+                if not isinstance(pid, str) or not self.db.execute(
+                        "DELETE FROM playlists WHERE pid=?", (pid,)).rowcount:
+                    raise web.HTTPConflict(text="歌單已不存在")
+                ids = [r["track_id"] for r in self.items() if r["playlist_id"] == pid]
+                self.db.executemany("DELETE FROM recommendations WHERE sid=?", [(i,) for i in ids])
+            elif set(data) == {"snapshot"}:
                 if self.snapshot() != data["snapshot"]:
                     raise web.HTTPConflict(text="清單已變更，請重新確認")
                 ids = [r[0] for r in self.db.execute("SELECT sid FROM recommendations")]
                 self.db.execute("DELETE FROM recommendations")
+                self.db.execute("DELETE FROM playlists")
             elif set(data) == {"revisions"}:
                 revs = data["revisions"]
                 if not isinstance(revs, list) or not 1 <= len(revs) <= 50 or not all(

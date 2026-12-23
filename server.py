@@ -13,6 +13,7 @@ from pathlib import Path, PureWindowsPath
 from swagger_ui_bundle import swagger_ui_path
 
 from aiohttp import web
+from playlists import Playlists
 from review import Review, review_page
 from storage import Store
 from slsk_search_py38 import BASE, AUDIO, SlskSearcher, clean_stem, display, validate, progress
@@ -255,7 +256,7 @@ SwaggerUIBundle({
   validatorUrl: null,
   persistAuthorization: false,
   queryConfigEnabled: false,
-  supportedSubmitMethods: ["get", "post"],
+  supportedSubmitMethods: ["get", "post", "patch", "put"],
   requestInterceptor: function (req) {
     const target = new URL(req.url, root);
     if (target.origin !== root.origin || !target.pathname.startsWith(root.pathname)) {
@@ -305,8 +306,10 @@ def make_app(service, token, owner_token=None, db_path=":memory:"):
                 valid = store.authorized(request)
             if not valid:
                 raise web.HTTPUnauthorized(text="Bearer token required")
-            if request.method == "POST" and request.content_type != "application/json":
+            if request.method in ("POST", "PUT", "PATCH") and request.content_type != "application/json":
                 raise web.HTTPUnsupportedMediaType(text="Use application/json")
+            if request.path.startswith(("/playlists", "/tracks/")):
+                request = request.clone(client_max_size=1048576)
             if handler == review.approve:
                 # Up to 50 approved names, including JSON-escaped Unicode.
                 request = request.clone(client_max_size=65536)
@@ -330,6 +333,7 @@ def make_app(service, token, owner_token=None, db_path=":memory:"):
     app.add_routes([web.post("/searches", service.start),
                     web.get("/searches/{sid}", service.results),
                     web.post("/searches/{sid}/recommendation", service.recommend)])
+    app.add_routes(Playlists(service).routes())
     app.on_cleanup.append(service.close)
     app.on_cleanup.append(store.close)
     return app

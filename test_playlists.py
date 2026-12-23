@@ -1,0 +1,142 @@
+import json
+import sqlite3
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import AsyncMock
+
+from aiohttp.test_utils import TestClient, TestServer
+from server import Service, demo_rows, make_app
+
+
+class PlaylistTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.path = Path(tmp.name)/"state.sqlite3"
+        await self.start()
+
+    async def start(self):
+        self.backend = AsyncMock()
+        self.backend.search.return_value = demo_rows()
+        self.service = Service(self.backend, False)
+        self.client = TestClient(TestServer(make_app(self.service, "agent", "owner", self.path)))
+        await self.client.start_server()
+
+    async def asyncTearDown(self):
+        await self.client.close()
+
+    async def call(self, method, path, body=None, status=200, key=None):
+        key = key or ("owner" if path.startswith("/review") else "agent")
+        res = await self.client.request(method, path, headers={"Authorization": "Bearer "+key}, json=body)
+        data = await res.json()
+        self.assertEqual(res.status, status, str(data)[:200])
+        return data
+
+    async def create(self):
+        data = await self.call("POST", "/playlists", dict(name="週末", tracks=[
+            dict(title=s) for s in ("A", "B", "C")]), 201)
+        self.pl = "/playlists/"+data["playlist_id"]
+        self.tracks = ["/tracks/"+t["track_id"] for t in data["tracks"]]
+        self.sources = self.tracks[0]+"/recommendations"
+
+    async def search(self):
+        s = await self.call("POST", "/searches", {"query": "Blue Sky"}, 202)
+        await self.service.task
+        data = await self.call("GET", "/searches/"+s["search_id"])
+        return [dict(candidate_id=r["candidate_id"], reason="ok", priority=i+1)
+                for i, r in enumerate(data["candidates"])]
+
+    async def test_fill_after_restart(self):
+        await self.create()
+        a = await self.search()
+        await self.call("POST", self.sources, dict(recommendations=[a[0]]))
+        before = (await self.call("GET", self.pl))["tracks"]
+        self.assertEqual((await self.call("GET", "/playlists"))[0]["missing"], 2)
+        await self.client.close()
+        await self.start()
+        await self.call("PATCH", self.tracks[1], dict(title="日文原名", artist="花耶"))
+        for i in (1, 2):
+            new = await self.search()
+            await self.call("POST", self.tracks[i]+"/recommendations", dict(recommendations=[new[i]]))
+        after = (await self.call("GET", self.pl))["tracks"]
+        self.assertEqual(before[0], after[0])
+        self.assertEqual(after[1]["title"], "日文原名")
+        self.assertEqual((await self.call("GET", "/playlists"))[0]["missing"], 0)
+        self.backend.download.assert_not_called()
+
+    async def test_append_replace_and_expiry(self):
+        await self.create()
+        a, b = await self.search(), await self.search()
+        payload = dict(recommendations=[a[2], b[0], b[2]])
+        first = await self.call("POST", self.sources, payload)
+        self.assertEqual([x["priority"] for x in first["recommendations"]], [1, 3])
+        self.assertEqual(first, await self.call("POST", self.sources, payload))
+        self.service.jobs.clear()
+        await self.call("POST", self.sources, dict(recommendations=[a[3]]), 404)
+        await self.call("PUT", self.sources, dict(recommendations=[a[2]], revision="stale"), 409)
+        result = await self.call("PUT", self.sources, dict(recommendations=[a[2]], revision=first["revision"]))
+        self.assertEqual(len(result["recommendations"]), 1)
+        cleared = await self.call("PUT", self.sources, dict(recommendations=[]))
+        self.assertEqual(cleared["status"], "missing")
+        self.assertFalse(any(r.get("file") for r in (await self.call("GET", "/review/items"))["items"]))
+
+    async def test_edits_and_delete(self):
+        await self.create()
+        await self.call("POST", "/playlists", dict(name="週末", tracks=[dict(title="A")]), 409)
+        await self.call("PATCH", self.pl, dict(name="新歌"))
+        await self.call("POST", self.pl+"/tracks", dict(tracks=[dict(title="D"), {}]), 400)
+        await self.call("POST", self.pl+"/tracks", dict(tracks=[dict(title="D")]), 201)
+        result = await self.call("GET", self.pl)
+        self.assertEqual(result["name"], "新歌")
+        self.assertEqual(len(result["tracks"]), 4)
+        old = await self.call("GET", "/review/items")
+        delete = dict(snapshot=old["snapshot"], playlist_id=result["playlist_id"])
+        await self.call("PATCH", self.tracks[0], dict(order=9, suggested_filename="Song"))
+        await self.call("POST", "/review/clear", delete, 409)
+        delete.update(snapshot=(await self.call("GET", "/review/items"))["snapshot"])
+        await self.call("POST", "/review/clear", delete, 401, key="agent")
+        await self.call("POST", "/review/clear", delete)
+        self.assertEqual(await self.call("GET", "/playlists"), [])
+
+    async def test_approval(self):
+        await self.create()
+        a = await self.search()
+        track = await self.call("POST", self.sources, dict(recommendations=a[:2]))
+        item = dict(revision=track["revision"], candidate_id=a[0]["candidate_id"])
+        await self.call("POST", "/review/downloads", dict(items=[dict(item, fallback_ids=[
+            a[2]["candidate_id"]])]), 409)
+        self.backend.download.side_effect = [IOError("offline"), IOError("offline"), "ok.mp3"]
+        await self.call("POST", "/review/downloads", dict(items=[item]), 202)
+        await self.service.download_task
+        self.assertEqual(self.backend.download.await_count, 1)
+        item["fallback_ids"] = [a[1]["candidate_id"]]
+        await self.call("POST", "/review/downloads", dict(items=[item], start_number=2), 202)
+        await self.service.download_task
+        t = (await self.call("GET", "/review/items"))["transfers"][0]
+        self.assertEqual(t["state"], "complete")
+        self.assertEqual(t["candidate_id"], a[1]["candidate_id"])
+        self.assertEqual(len(t["attempts"]), 1)
+        self.assertTrue(t["target"].startswith("02_"))
+
+    async def test_legacy_migration(self):
+        await self.client.close()
+        self.path.unlink()
+        db = sqlite3.connect(str(self.path))
+        db.execute("CREATE TABLE recommendations(id INTEGER PRIMARY KEY,sid TEXT UNIQUE,revision TEXT UNIQUE,payload TEXT)")
+        for i in ("1", "2"):
+            r = dict(search_id=i, revision=i, query="舊歌", reason="舊推薦", created_at=123, candidate_id=None)
+            if i == "1":
+                r.update(demo_rows()[0], candidate_id="1-1", playlist="舊歌單")
+            db.execute("INSERT INTO recommendations(sid,revision,payload) VALUES(?,?,?)", (i,i,json.dumps(r)))
+        db.commit()
+        db.close()
+        await self.start()
+        lists = await self.call("GET", "/playlists")
+        self.assertEqual({x["name"] for x in lists}, {"未分類", "舊歌單"})
+        await self.client.close()
+        await self.start()
+        self.assertEqual(await self.call("GET", "/playlists"), lists)
+        await self.call("POST", "/review/downloads", dict(items=[dict(revision="1", candidate_id="1-1")]), 202)
+        await self.service.download_task
+        self.backend.download.assert_awaited_once()

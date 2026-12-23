@@ -8,11 +8,17 @@ SlskAgent 是給 MuseAI 等 Agent 使用的本機 Soulseek 搜尋服務。你用
 
 | 角色 | 已實作的工作 |
 | --- | --- |
-| Python 服務 | 維持 Soulseek 連線、非同步搜尋公開音檔、去重、初步排序、暫存候選與最後一次推薦 |
-| MuseAI 或其他外部 Agent | 透過三個工具取得候選，依使用者需求比較並回報首選，也能明確表示無合適結果 |
+| Python 服務 | 維持 Soulseek 連線、非同步搜尋公開音檔、去重、初步排序、暫存搜尋結果、持久保存歌單與多個推薦來源 |
+| MuseAI 或其他外部 Agent | 建立歌單，依使用者需求比較、補歌及推薦多個來源 |
 | 本機使用者 | 在推薦頁查看理由與完整路徑，批次勾選後確認下載並追蹤進度，也可沿用主控台 |
 
-目前可獨立執行，尚未整合 Uni2Share。服務不含語言模型，不需設定模型金鑰。只啟動伺服器會得到規則排序，語意判斷由你另外接入的 Agent 完成。
+服務不含語言模型，不需設定模型金鑰。只啟動伺服器會得到規則排序，語意判斷由你另外接入的 Agent 完成。
+
+## 2.0 升級與補歌
+
+停止服務後，先備份原有的 `review.sqlite3` 與 `review-demo.sqlite3`（若存在），執行 `git pull` 並用原本的 Python 環境重啟。首次開啟會自動移轉舊推薦，每筆成為獨立曲目，同名歌單分組，缺少名稱的歸入「未分類」。未找到的紀錄也保留，舊資料沒有曲名時暫用搜尋字。若需回退至 1.x，請還原備份。請讓 MuseAI 重新匯入新版 `openapi.json`。
+
+可以先請 MuseAI「建立週末歌單，先列出這三首，再逐首找來源，每首最多推薦三個」。之後說「週末歌單的第二首改用日文原名，第三首可接受 Live，只補這兩首」。即使搜尋已過期或服務重啟，Agent 仍可查歌單繼續處理。完整請求見 [歌單與補歌範例](AGENT_PROMPT.md)。
 
 <a id="demo"></a>
 ## 先跑一次離線示範
@@ -52,10 +58,11 @@ py -3.8 agent.py recommend SID CID "歌手、曲名與指定的 Live 版本相�
 
 1. 使用 `server.py` 啟動。想先試介面可加上 `--demo`，照上方步驟搜尋並送出推薦，模擬模式不會寫入音檔。
 2. 首次啟動新版服務會在專案目錄建立 `owner.token`。在頁面貼上這個檔案的內容，無須加 Bearer。可勾選「記住這台裝置 30 天」，重新整理、關閉瀏覽器或服務重啟後仍可登入。未勾選時僅在此頁保留金鑰，重新整理需再次登入。
-3. 每次搜尋顯示最後一筆已提交的推薦。只有搜尋、尚未送出推薦時，清單不會顯示該次搜尋。若推薦為空，會顯示理由，無法勾選。已提交的推薦會保留至手動清除。原始搜尋仍在建立 30 分鐘後過期，但推薦頁仍可使用已保存的檔案資訊下載。
+3. 可選歌單或「只看未找到」。展開「選擇下載來源」切換分享者。舊版單次搜尋顯示最後一筆推薦。只有搜尋、尚未送出推薦時，清單不會顯示該次搜尋。若推薦為空，會顯示理由，無法勾選。已提交的推薦會保留至手動清除。原始搜尋仍在建立 30 分鐘後過期，但推薦頁仍可使用已保存的檔案資訊下載。
 4. 逐筆勾選或全選，每批最多 50 筆。按「下載所選」，用 ↑ ↓ 調整順序，核對預覽檔名、分享者和完整路徑後按「確認加入佇列」。若推薦已變更或清除，整批不會加入，請重新勾選。請勿重複選取同一分享者的相同檔案。
-5. 「下載紀錄」每 3 秒更新排隊狀態、傳輸進度及失敗原因。依序處理，單筆失敗會繼續下一筆。可回推薦結果重試仍在清單內的失敗項目。關閉網頁不影響已確認的工作。重啟服務會清空下載佇列與下載紀錄，保留推薦，不會自動續傳。
-6. 按「清除此筆」、「清除所選」或「清除全部推薦」並確認。清除不會取消已核准的下載，也不會刪除音檔或下載紀錄。若確認期間清單已改變，請重新核對。
+5. 若同一首歌有其他來源，可以在確認視窗勾選「失敗時依序嘗試下列備選來源」（預設關閉）。請逐筆核對，備選可能有不同版本、格式、大小和檔名。只會嘗試確認當時列出的來源，遇到成功即停止。每個來源各有 1,800 秒上限，大小警告視為完成。若不同曲目共用了同一來源，請分批處理或關閉備選。
+6. 「下載紀錄」每 3 秒更新排隊狀態、傳輸進度及失敗原因。依序處理，單筆失敗會繼續下一筆。可回推薦結果重試仍在清單內的失敗項目。關閉網頁不影響已確認的工作。重啟服務會清空下載佇列與下載紀錄，保留推薦，不會自動續傳。
+7. 「移除此曲」及「清除所選」會移除整首曲目與所有來源。選定歌單可刪除整份歌單，在全部歌單下「清除所有歌單」會移除所有歌單與曲目，操作前皆需確認。清除不會取消已核准的下載，也不會刪除音檔或下載紀錄。若確認期間清單已改變，請重新核對。
 
 **曲目順序**　同名歌單會排在一起，依建議曲序由小到大排列。確認時依首次勾選的歌單順序分組，同組缺少曲序的排在最後，同序依勾選順序。全選依畫面順序。整批從 01 連續編號，略過未勾選項目。例如 `03_song1.mp3`、`07_song2.mp3` 會存成 `01_song1.mp3`、`02_song2.mp3`。每批可指定起始曲號（1 至 999），或取消「重新編號」保留原檔名。原檔名開頭的 1 至 3 位數字加空格、點、底線或連字號會被視為舊曲號，歌名本身以數字開頭時請先確認預覽。副檔名與音訊標籤不變。同名時另加 (1)、(2) 等序號，以下載紀錄為準。批次中個別下載失敗時保留其曲號。主控台仍使用原檔名。
 
@@ -87,7 +94,7 @@ py -3.8 agent.py recommend SID CID "歌手、曲名與指定的 Live 版本相�
 4. 展開 **GET /searches/{sid}**，按 **Try it out**，將剛才的編號貼入 `sid` 後按 **Execute**。若仍是 `searching`，稍後再按 **Execute**。示範模式完成後可看到四筆候選。
 5. 選用 **POST /searches/{sid}/recommendation**。沿用同一個 `sid`，將範例中的 `REPLACE_WITH_CANDIDATE_ID` 換成該次搜尋的完整候選編號，修改理由並執行。再查一次 GET 即可看到 `recommendation`。此操作不會下載檔案。
 
-`/docs`、其靜態資源與 `/openapi.json` 可匿名讀取。三個業務 API 都需要 Token。文件資源由本機套件提供，無須連到 CDN。重新整理後需重新授權。請勿分享含 Authorization 標頭的畫面或 curl 範例。若文件僅限私人使用，請在 Nginx 一併限制整個服務路徑的存取。
+`/docs`、其靜態資源與 `/openapi.json` 可匿名讀取。所有業務 API 都需要 Token。文件資源由本機套件提供，無須連到 CDN。重新整理後需重新授權。請勿分享含 Authorization 標頭的畫面或 curl 範例。若文件僅限私人使用，請在 Nginx 一併限制整個服務路徑的存取。
 
 <a id="muse"></a>
 ## MuseAI 串接方式
@@ -105,18 +112,30 @@ py -3.8 agent.py recommend SID CID "歌手、曲名與指定的 Live 版本相�
 - **HTTP** — 將下表路徑直接接在 `{BASE_URL}` 後。可參閱 [呼叫範例](AGENT_PROMPT.md)。
 - **本機 CLI** — [agent.py](agent.py) 直接連同一台電腦上的預設服務並讀取本機金鑰。透過 Nginx 串接時請使用 HTTP 或 OpenAPI。
 
-工具提供搜尋、查詢與記錄推薦三項操作。搜尋策略、偏好格式及推薦筆數由呼叫端依需求決定。
+工具提供搜尋、查詢、歌單管理與推薦操作。搜尋策略、偏好格式及推薦筆數由呼叫端依需求決定。
 
 <a id="api"></a>
 ## REST API
 
-每次請求都需 `Authorization: Bearer <token>`，POST 使用 `Content-Type: application/json`。
+每次請求都需 `Authorization: Bearer <token>`，POST、PATCH、PUT 使用 `Content-Type: application/json`。
 
 | 工具 | HTTP 路徑 | 回傳 |
 | --- | --- | --- |
 | `searchAudio` | `POST /searches` | 202 和 `search_id` |
 | `getCandidates` | `GET /searches/{sid}` | 狀態、完成後的 `total`、`candidates` 與已提交的最後一筆 `recommendation` |
 | `recommendAudio` | `POST /searches/{sid}/recommendation` | 已記錄的候選編號與理由，不會啟動下載 |
+| `listPlaylists` | `GET /playlists` | 歌單 ID、名稱、總首數與缺歌數 |
+| `createPlaylist` | `POST /playlists` | 建立歌單，回傳曲目 ID |
+| `getPlaylist` | `GET /playlists/{id}` | 歌單內容及各曲來源 |
+| `renamePlaylist` | `PATCH /playlists/{id}` | 修改名稱 |
+| `addTracks` | `POST /playlists/{id}/tracks` | 追加並回傳新曲目 |
+| `updateTrack` | `PATCH /tracks/{id}` | 修改曲名、歌手、順序或建議檔名 |
+| `appendRecommendations` | `POST /tracks/{id}/recommendations` | 追加來源，可重複提交 |
+| `replaceRecommendations` | `PUT /tracks/{id}/recommendations` | 以完整陣列替換，傳空陣列可清空來源並保留曲目 |
+
+歌單名稱不可重複。建立與新增每次 1–200 首。每首最多 20 個來源，可來自多次搜尋，依分享者與完整路徑去重，優先序數字小者優先。新增來源需尚未過期的候選 ID，本曲已保存的來源可在搜尋過期後繼續沿用。曲目編輯、追加和替換都可帶 `revision` 以檢查是否已被修改。舊版 `recommendAudio` 仍會取代同次搜尋的推薦，歌單操作請使用新端點。
+
+本機命令列也支援 `agent.py list`、`get ID`、`create JSON`、`rename ID JSON`、`add ID JSON`、`edit ID JSON`、`append ID JSON`、`replace ID JSON`。JSON 參數可用 `-` 從標準輸入讀取 UTF-8。
 
 建立搜尋時，只有 `query` 送往 Soulseek。`artist` 與 `title` 用於本機排序。
 
@@ -207,7 +226,7 @@ $r.candidates | Format-Table candidate_id,filename,text_score,extra_versions
 
 若顯示「下載完成，大小與搜尋紀錄不同」，代表傳輸完成，傳輸宣告、已接收與本機檔案的位元組數相符，但與搜尋時的數字不同。下載紀錄會列出四個數值。若檔案為空、缺少傳輸大小或傳輸與本機大小不符，仍會標示失敗。大小相符不保證音訊內容正確。已安裝 FLAC 命令列工具時，可使用 `flac -t "檔案路徑.flac"` 檢查音訊串流。
 
-**保護本機資料** — `account.json` 內含明文密碼。不要分享或提交該檔、`agent.token`、`owner.token` 或下載內容。要更換 API 金鑰，停止服務、移除 `agent.token` 後重新啟動並更新工具設定。請勿將服務直接公開上網。若 Agent 有完整 Shell 或桌面控制權，仍可繞過這三個工具的權限範圍。
+**保護本機資料** — `account.json` 內含明文密碼。不要分享或提交該檔、`agent.token`、`owner.token` 或下載內容。要更換 API 金鑰，停止服務、移除 `agent.token` 後重新啟動並更新工具設定。請勿將服務直接公開上網。若 Agent 有完整 Shell 或桌面控制權，仍可繞過這些工具的權限範圍。
 
 <a id="tests"></a>
 ## 測試與限制
@@ -216,7 +235,7 @@ $r.candidates | Format-Table candidate_id,filename,text_score,extra_versions
 .\.venv\Scripts\python.exe -m unittest -v
 ```
 
-已在 Linux、CPython 3.8.20 通過 26 項離線測試。[推薦頁測試](test_review.py) 涵蓋權限隔離、批次確認、重啟保存、清除、登入撤銷、拒絕變更或重複項目、失敗重試與離線模擬。[API 測試](test_api.py) 涵蓋驗證、版本排序、空結果、編號歸屬、過期與人工確認。[底層測試](test_slsk.py) 涵蓋搜尋、選檔、下載開關、完成、失敗和逾時。測試模擬 P2P 連線，尚未驗證 Windows 7 搭配 Python 3.8.9、實際 Soulseek 傳輸或 MuseAI 端到端串接。
+已在 Linux、CPython 3.8.20 通過 39 項離線測試。[歌單測試](test_playlists.py) 涵蓋舊資料移轉、跨次補歌、替換、過期與備選確認。[推薦頁測試](test_review.py) 涵蓋權限隔離、批次確認、重啟保存、清除、登入撤銷、拒絕變更或重複項目、失敗重試與離線模擬。[API 測試](test_api.py) 涵蓋驗證、版本排序、空結果、編號歸屬、過期與人工確認。[底層測試](test_slsk.py) 涵蓋搜尋、選檔、下載開關、完成、失敗和逾時。測試模擬 P2P 連線，尚未驗證 Windows 7 搭配 Python 3.8.9、實際 Soulseek 傳輸或 MuseAI 端到端串接。
 
 | 情況 | 處理方式 |
 | --- | --- |

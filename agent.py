@@ -9,10 +9,23 @@ from urllib.error import HTTPError, URLError
 import re
 
 
-def call(path, body=None):
+OPERATIONS = {
+    "list": ("GET", "/playlists"),
+    "create": ("POST", "/playlists"),
+    "get": ("GET", "/playlists/{}"),
+    "rename": ("PATCH", "/playlists/{}"),
+    "add": ("POST", "/playlists/{}/tracks"),
+    "edit": ("PATCH", "/tracks/{}"),
+    "append": ("POST", "/tracks/{}/recommendations"),
+    "replace": ("PUT", "/tracks/{}/recommendations"),
+}
+
+
+def call(path, body=None, method=None):
     token = Path(__file__).with_name("agent.token").read_text("ascii").strip()
     data = None if body is None else json.dumps(body).encode()
-    req = Request("http://127.0.0.1:8787/searches" + path, data=data,
+    route = path if method else "/searches"+path
+    req = Request("http://127.0.0.1:8787" + route, data=data, method=method,
                   headers={"Authorization": "Bearer " + token, "Content-Type": "application/json"})
     with urlopen(req, timeout=10) as r:
         return json.load(r)
@@ -35,8 +48,27 @@ def main():
     rec.add_argument("--playlist")
     rec.add_argument("--suggested-order", type=int)
     rec.add_argument("--suggested-filename", help="曲名 - 歌手，不含曲號及副檔名")
+    for op, (method, route) in OPERATIONS.items():
+        sub = cmd.add_parser(op)
+        if "{}" in route:
+            sub.add_argument("id")
+        if method != "GET":
+            sub.add_argument("body", help="JSON object or - for UTF-8 stdin")
     a = parser.parse_args()
-    if a.op == "search":
+    if a.op in OPERATIONS:
+        method, route = OPERATIONS[a.op]
+        if "{}" in route:
+            if not re.fullmatch("[0-9a-f]{12,16}", a.id):
+                parser.error("invalid id")
+            route = route.format(a.id)
+        body = None
+        if method != "GET":
+            try:
+                body = json.loads(sys.stdin.buffer.read().decode("utf-8-sig") if a.body == "-" else a.body)
+            except ValueError:
+                parser.error("invalid JSON")
+        res = call(route, body, method)
+    elif a.op == "search":
         res = call("", dict(query=a.query, artist=a.artist, title=a.title, limit=a.limit))
         for _ in range(45):
             if a.no_wait or res["status"] != "searching":

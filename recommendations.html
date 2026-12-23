@@ -195,6 +195,40 @@
         border-color: #159d87;
         background: #f6fffc;
       }
+      #filters {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 12px;
+        margin: 16px 0;
+      }
+      #playlist {
+        font: inherit;
+        max-width: 100%;
+        padding: 9px;
+        border: 1px solid #bfd6de;
+        background: white;
+        border-radius: 8px;
+        color: inherit;
+      }
+      .source {
+        display: flex;
+        align-items: flex-start;
+        gap: 10px;
+        padding: 10px 0;
+        border-bottom: 1px solid #dfe8eb;
+        overflow-wrap: anywhere;
+      }
+      .source input {
+        flex: none;
+      }
+      .source small {
+        display: block;
+      }
+      .backup {
+        padding: 6px 0;
+        color: #805419;
+      }
       article input {
         flex-shrink: 0;
         margin-top: 5px !important;
@@ -433,13 +467,18 @@
             <div id="status" class="muted"></div>
           </div>
           <div class="row">
-            <button id="clearAll" class="clean">清除全部推薦</button>
+            <button id="clearAll" class="clean">清除所有歌單</button>
             <button id="refresh" class="alt">重新載入</button>
           </div>
         </div>
         <div id="notice"></div>
         <nav><button id="inbox"></button><button id="history"></button></nav>
         <div id="warn" role="alert"></div>
+        <div id="filters">
+          <select id="playlist" aria-label="歌單"></select
+          ><label><input type="checkbox" id="missing" />只看未找到</label
+          ><button id="deleteList" class="clean">刪除歌單</button>
+        </div>
         <div id="selectbar" class="end">
           <label><input type="checkbox" id="all" />全選可下載項目</label
           ><small>每次最多 50 筆</small>
@@ -456,6 +495,12 @@
       <h2 id="heading">確認下載</h2>
       <p id="destination"></p>
       <div id="options">
+        <label id="backupOption"
+          ><input
+            type="checkbox"
+            id="fallback"
+          />失敗時依序嘗試下列備選來源</label
+        >
         <label
           ><input type="checkbox" id="aiNames" checked />使用 AI 建議檔名</label
         >
@@ -497,7 +542,23 @@
         if (cls) e.className = cls;
         return e;
       }
+      const choices = new Map();
+      let pid = "";
+      $("playlist").onchange = () => {
+        pid = $("playlist").value;
+        $("playlist").blur();
+        selected.clear();
+        draw();
+      };
+      $("missing").onchange = () => {
+        selected.clear();
+        draw();
+      };
       function logout() {
+        choices.clear();
+        pid = "";
+        $("playlist").textContent = "";
+        $("missing").checked = false;
         epoch++;
         token = "";
         data = null;
@@ -584,21 +645,48 @@
       function draw() {
         const history = tab === "history",
           list = $("list");
-        const rows = history ? data.transfers.slice().reverse() : data.items;
+        $("filters").hidden = history;
+        const pl = data.playlists.find((x) => x.playlist_id === pid);
+        if (pid && !pl) {
+          pid = "";
+          selected.clear();
+        }
+        $("playlist").textContent = "";
+        $("playlist").add(new Option("全部歌單", ""));
+        for (const x of data.playlists)
+          $("playlist").add(
+            new Option(
+              x.name + " · " + x.total + " 首，未找到 " + x.missing,
+              x.playlist_id,
+            ),
+          );
+        $("playlist").value = pid;
+        $("deleteList").hidden = !pid;
+        const visible = data.items
+          .filter(
+            (r) =>
+              (!pid || r.playlist_id === pid) &&
+              (!$("missing").checked || !r.candidate_id),
+          )
+          .map((r) => {
+            const choice = r.sources.find(
+              (s) => s.candidate_id === choices.get(r.revision),
+            );
+            return choice ? { ...r, ...choice } : r;
+          });
+        const rows = history ? data.transfers.slice().reverse() : visible;
         const open = new Set(
           Array.from(
             list.querySelectorAll("details[open]"),
             (d) => d.dataset.key,
           ),
         );
-        const tracking = new Map(
-          data.transfers.map((t) => [t.candidate_id, t]),
-        );
-        available = data.items.filter(
+        const tracking = new Map(data.transfers.map((t) => [t.track_id, t]));
+        available = visible.filter(
           (x) =>
             x.candidate_id &&
-            (!tracking.has(x.candidate_id) ||
-              tracking.get(x.candidate_id).state === "failed"),
+            (!tracking.has(x.track_id) ||
+              tracking.get(x.track_id).state === "failed"),
         );
         for (const id of selected)
           if (!available.some((x) => x.revision === id)) selected.delete(id);
@@ -608,7 +696,8 @@
           $(k).classList.toggle("selected", k === tab);
         $("selectbar").hidden = $("actions").hidden =
           history || !available.length;
-        $("clearAll").hidden = history || !data.items.length;
+        $("clearAll").hidden =
+          history || !!pid || $("missing").checked || !data.items.length;
         $("mode").hidden = !data.demo;
         $("notice").textContent = data.demo
           ? "模擬資料，不會下載實際檔案。"
@@ -627,7 +716,9 @@
               "span",
               history
                 ? "確認下載後，進度會顯示在這裡。"
-                : "請先搜尋並提交推薦。只有搜尋結果時，這裡不會出現項目。",
+                : $("missing").checked
+                  ? "目前沒有缺少來源的曲目。"
+                  : "請先建立曲目或提交推薦。",
             ),
           );
           list.append(empty);
@@ -636,7 +727,7 @@
           const card = node("article"),
             box = node("div", null, "content"),
             id = r.candidate_id,
-            t = tracking.get(id);
+            t = tracking.get(r.track_id);
           if (!history && available.includes(r)) {
             const check = node("input");
             check.type = "checkbox";
@@ -665,6 +756,10 @@
               "tag",
             ),
           );
+          if (!history && id)
+            box.append(
+              node("strong", [r.title, r.artist].filter(Boolean).join(" · ")),
+            );
           box.append(top);
           const meta = node("div", null, "info");
           if (r.playlist) meta.append(node("span", "歌單　" + r.playlist));
@@ -689,7 +784,44 @@
               ),
             );
           box.append(meta, node("div", "推薦理由　" + r.reason, "reason"));
+          if (!history && r.sources.length > 1) {
+            const panel = node("details");
+            panel.dataset.key = r.revision;
+            panel.open = open.has(r.revision);
+            panel.append(
+              node("summary", "選擇下載來源 · " + r.sources.length + " 筆"),
+            );
+            r.sources.forEach((s, i) => {
+              const label = node("label", null, "source"),
+                radio = node("input");
+              radio.type = "radio";
+              radio.name = r.revision;
+              radio.checked = s.candidate_id === id;
+              radio.disabled = !available.includes(r);
+              radio.onchange = () => {
+                choices.set(r.revision, s.candidate_id);
+                draw();
+              };
+              const description = node(
+                "div",
+                (i ? "備選 " + i : "首選") +
+                  " · " +
+                  s.user +
+                  " · " +
+                  size(s.size),
+              );
+              description.append(
+                node("small", s.file),
+                node("small", s.reason),
+              );
+              label.append(radio, description);
+              panel.append(label);
+            });
+            box.append(panel);
+          }
           if (t) {
+            for (const err of t.attempts || [])
+              box.append(node("small", err, "bad"));
             if (["active", "starting", "queued"].includes(t.state)) {
               const bar = node("progress");
               bar.max = t.transfer_size || r.size || 1;
@@ -727,7 +859,7 @@
             box.append(more);
           }
           if (!history) {
-            const clear = node("button", "清除此筆", "clean");
+            const clear = node("button", "移除此曲", "clean");
             clear.onclick = () => askClear([r]);
             box.append(clear);
           }
@@ -737,12 +869,17 @@
         update();
       }
       async function refresh(silent = false) {
-        if (busy || $("confirm").open) return;
+        if (
+          busy ||
+          $("confirm").open ||
+          document.activeElement === $("playlist")
+        )
+          return;
         busy = true;
         const stamp = epoch;
         try {
           const result = await api("items");
-          if (stamp !== epoch) return;
+          if (stamp !== epoch || $("confirm").open) return;
           result.items = ordered(result.items);
           data = result;
           $("auth").hidden = true;
@@ -812,7 +949,10 @@
           ? { snapshot: data.snapshot }
           : { revisions: rows.map((r) => r.revision) };
         $("heading").textContent =
-          "清除" + (all ? "全部" : "") + "推薦 · " + rows.length + " 筆";
+          (all ? "清除所有歌單與曲目" : "移除曲目及其全部來源") +
+          " · " +
+          rows.length +
+          " 筆";
         $("destination").textContent =
           "清除後無法復原。已下載的音檔、下載紀錄及排隊中的工作都會保留。";
         $("summary").textContent = "";
@@ -822,6 +962,15 @@
         $("send").className = "danger";
         $("confirm").showModal();
       }
+      $("deleteList").onclick = () => {
+        const pl = data.playlists.find((x) => x.playlist_id === pid);
+        if (!pl) return;
+        askClear([
+          { query: pl.name + " · 共 " + pl.total + " 首，包含所有候選來源" },
+        ]);
+        clearing = { playlist_id: pid, snapshot: data.snapshot };
+        $("heading").textContent = "刪除整份歌單";
+      };
       $("clearPicked").onclick = () => askClear(picked());
       $("clearAll").onclick = () => askClear(data.items, true);
       $("go").onclick = () => {
@@ -841,6 +990,8 @@
           : "請確認你有權下載以下檔案。音檔會存到伺服器的 downloads/ 目錄。";
         $("summary").textContent = "";
         $("options").hidden = false;
+        $("fallback").checked = false;
+        $("backupOption").hidden = !batch.some((r) => r.sources.length > 1);
         $("start").value = 1;
         preview();
         $("confirm").showModal();
@@ -909,10 +1060,22 @@
             node("div", r.file),
             node("small", r.user + " · " + size(r.size)),
           );
+          if ($("fallback").checked)
+            for (const s of r.sources) {
+              if (s.candidate_id !== r.candidate_id)
+                li.append(
+                  node(
+                    "div",
+                    "備選 · " + s.user + " · " + size(s.size) + " · " + s.file,
+                    "backup",
+                  ),
+                );
+            }
           $("summary").append(li);
         });
       }
-      $("aiNames").onchange =
+      $("fallback").onchange =
+        $("aiNames").onchange =
         $("numbered").onchange =
         $("start").oninput =
           preview;
@@ -946,6 +1109,11 @@
               candidate_id: r.candidate_id,
               revision: r.revision,
               filename: chosenStem(r) || null,
+              fallback_ids: $("fallback").checked
+                ? r.sources
+                    .filter((s) => s.candidate_id !== r.candidate_id)
+                    .map((s) => s.candidate_id)
+                : [],
             })),
           });
           selected.clear();
