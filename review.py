@@ -1,6 +1,5 @@
 """Owner-only review endpoints, kept out of the Agent tool schema."""
 import asyncio
-import time
 from pathlib import Path
 from aiohttp import web
 from slsk_search_py38 import BASE, display
@@ -20,22 +19,19 @@ class Review:
         self.transfers = {}
         self.queue = asyncio.Queue()
 
-    def current(self):
-        self.service.prune()
-        for job in reversed(list(self.service.jobs.values())):
-            pub = job["public"]
-            rec = pub.get("recommendation")
-            if not rec:
-                continue
-            cid = rec["candidate_id"]
-            yield dict(candidate_id=cid, search_id=pub["search_id"], query=pub["query"],
-                       reason=rec["reason"], revision=job["revision"],
-                       expires_in=max(0, int(job["created"]+1800-time.monotonic())),
-                       **(job["rows"][cid] if cid else {}))
+    async def clear(self, request):
+        ids = self.service.store.remove(await request.json())
+        for sid in ids:
+            job = self.service.jobs.get(sid)
+            if job:
+                job["public"].pop("recommendation", None)
+                job.pop("revision", None)
+        return web.json_response({"removed": len(ids)})
 
     async def listing(self, request):
         return web.json_response(dict(enabled=True, demo=self.service.demo,
-                                      items=list(self.current()), transfers=list(self.transfers.values())),
+                                      snapshot=self.service.store.snapshot(),
+                                      items=list(self.service.store.items()), transfers=list(self.transfers.values())),
                                  headers={"Cache-Control": "no-store"})
 
     async def approve(self, request):
@@ -45,7 +41,7 @@ class Review:
         items = data.get("items") if isinstance(data, dict) else None
         if not isinstance(items, list) or not 1 <= len(items) <= 50:
             raise web.HTTPBadRequest(text="請選取 1 到 50 筆")
-        lookup = {r["candidate_id"]: r for r in self.current() if r["candidate_id"]}
+        lookup = {r["candidate_id"]: r for r in self.service.store.items() if r["candidate_id"]}
         staged = {}
         identities = {(v["user"], v["file"]) for v in self.transfers.values()
                       if v["state"] != "failed"}
@@ -53,7 +49,7 @@ class Review:
             cid = item.get("candidate_id") if isinstance(item, dict) else None
             r = lookup.get(cid) if isinstance(cid, str) else None
             if not r or item.get("revision") != r["revision"]:
-                raise web.HTTPConflict(text="推薦已變更或過期，請重新勾選")
+                raise web.HTTPConflict(text="推薦已變更或清除，請重新勾選")
             key = (r["user"], r["file"])
             if key in identities:
                 raise web.HTTPConflict(text="同一分享者的相同檔案已選取、已排隊或已完成")
@@ -63,7 +59,7 @@ class Review:
         # even if a later recommendation changes or its search expires.
         for cid, r in staged.items():
             self.transfers[cid] = dict(r, state="queued", received=0, speed=0)
-            self.queue.put_nowait((cid, self.service.jobs[r["search_id"]]["rows"][cid]))
+            self.queue.put_nowait((cid, dict(r)))
         if not self.service.download_task or self.service.download_task.done():
             self.service.download_task = asyncio.create_task(self.drain())
         return web.json_response({"accepted": list(staged)}, status=202)

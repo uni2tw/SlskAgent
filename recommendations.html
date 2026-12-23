@@ -335,6 +335,25 @@
           font-size: 14px;
         }
       }
+      .danger {
+        background: #a63832;
+        color: white;
+      }
+      .clean {
+        color: #943832;
+        background: none;
+        padding: 6px 9px;
+        font-size: 14px;
+      }
+      #rememberBox {
+        display: block;
+        margin: 0 0 16px;
+      }
+      #actions .clear {
+        background: transparent;
+        color: white;
+        border-color: #8498a3;
+      }
     </style>
   </head>
   <body>
@@ -364,9 +383,12 @@
           autocomplete="off"
           placeholder="只貼上 Token 本身"
         />
+        <label id="rememberBox"
+          ><input type="checkbox" id="remember" />記住這台裝置 30 天</label
+        >
         <button>查看推薦</button>
         <div role="alert" id="feedback"></div>
-        <small>金鑰只保留在本頁記憶體中。重新整理後需再次登入。</small>
+        <small>共用裝置請勿勾選。登出會撤銷本次登入。</small>
       </form>
       <section id="board" hidden>
         <div class="end">
@@ -377,7 +399,10 @@
             </div>
             <div id="status" class="muted"></div>
           </div>
-          <button id="refresh" class="alt">重新載入</button>
+          <div class="row">
+            <button id="clearAll" class="clean">清除全部推薦</button>
+            <button id="refresh" class="alt">重新載入</button>
+          </div>
         </div>
         <div id="notice"></div>
         <nav><button id="inbox"></button><button id="history"></button></nav>
@@ -388,7 +413,9 @@
         </div>
         <div id="list"></div>
         <div id="actions" class="end">
-          <span id="total"></span><button id="go" disabled>下載所選</button>
+          <span id="total"></span
+          ><button id="clearPicked" class="clear" disabled>清除所選</button
+          ><button id="go" disabled>下載所選</button>
         </div>
       </section>
     </main>
@@ -409,7 +436,8 @@
       base.pathname = base.pathname.replace(/recommendations\/?$/, "");
       const selected = new Set(),
         size = (n) => (n / 1048576).toFixed(2) + " MiB";
-      let token = "",
+      let clearing = null,
+        token = "",
         data = null,
         tab = "inbox",
         available = [],
@@ -447,13 +475,21 @@
           cache: "no-store",
           redirect: "error",
           headers: {
-            Authorization: "Bearer " + token,
+            "X-Slsk-Review": "1",
+            ...(token ? { Authorization: "Bearer " + token } : {}),
             "Content-Type": "application/json",
           },
           body: body ? JSON.stringify(body) : undefined,
         });
-        if (r.status === 401)
-          throw Error("金鑰無效，請使用 owner.token，不能使用 agent.token。");
+        if (r.status === 401) {
+          const err = Error(
+            token
+              ? "金鑰無效，請使用 owner.token。"
+              : "登入已過期，請重新登入。",
+          );
+          err.unauthorized = true;
+          throw err;
+        }
         const result = await r.json();
         if (!r.ok) throw Error(result.error || "請求失敗");
         return result;
@@ -469,7 +505,7 @@
           rows.length +
           " 筆 · " +
           size(rows.reduce((n, x) => n + x.size, 0));
-        $("go").disabled = !rows.length;
+        $("clearPicked").disabled = $("go").disabled = !rows.length;
         $("go").textContent = data.demo ? "模擬下載" : "下載所選";
       }
       const states = {
@@ -507,13 +543,16 @@
           $(k).classList.toggle("selected", k === tab);
         $("selectbar").hidden = $("actions").hidden =
           history || !available.length;
+        $("clearAll").hidden = history || !data.items.length;
         $("mode").hidden = !data.demo;
-        $("notice").textContent = data.demo ? "模擬資料，不會下載實際檔案。" : "";
+        $("notice").textContent = data.demo
+          ? "模擬資料，不會下載實際檔案。"
+          : "";
         $("status").textContent =
           "更新於 " +
           new Date().toLocaleTimeString() +
           " · " +
-          (history ? "紀錄保留至服務重啟" : "搜尋建立後 30 分鐘內有效");
+          (history ? "紀錄保留至服務重啟" : "推薦會保留至手動清除");
         list.textContent = "";
         if (!rows.length) {
           const empty = node("div", null, "empty");
@@ -572,7 +611,10 @@
               meta.append(node("span", s));
           if (!history)
             meta.append(
-              node("span", "剩餘 " + Math.ceil(r.expires_in / 60) + " 分鐘"),
+              node(
+                "span",
+                new Date(r.created_at * 1000).toLocaleString("zh-TW"),
+              ),
             );
           box.append(meta, node("div", "推薦理由　" + r.reason, "reason"));
           if (t) {
@@ -609,13 +651,18 @@
             );
             box.append(more);
           }
+          if (!history) {
+            const clear = node("button", "清除此筆", "clean");
+            clear.onclick = () => askClear([r]);
+            box.append(clear);
+          }
           card.append(box);
           list.append(card);
         }
         update();
       }
-      async function refresh() {
-        if (!token || busy || $("confirm").open) return;
+      async function refresh(silent = false) {
+        if (busy || $("confirm").open) return;
         busy = true;
         const stamp = epoch;
         try {
@@ -627,20 +674,45 @@
           $("feedback").textContent = "";
           draw();
         } catch (e) {
-          if (stamp === epoch)
-            $(data ? "warn" : "feedback").textContent = e.message;
+          if (stamp !== epoch) return;
+          if (e.unauthorized) {
+            logout();
+            if (silent) return;
+          }
+          $(data ? "warn" : "feedback").textContent = e.message;
         } finally {
           if (stamp === epoch) busy = false;
         }
       }
-      $("auth").onsubmit = (e) => {
+      $("auth").onsubmit = async (e) => {
         e.preventDefault();
         if (busy) return;
         token = $("key").value.trim();
         $("key").value = "";
-        refresh();
+        if ($("remember").checked) {
+          busy = true;
+          try {
+            await api("session", { secure: location.protocol === "https:" });
+            token = "";
+          } catch (e) {
+            token = "";
+            $("feedback").textContent = e.message;
+            return;
+          } finally {
+            busy = false;
+          }
+        }
+        await refresh();
       };
-      $("signout").onclick = logout;
+      $("signout").onclick = async () => {
+        try {
+          await api("logout", {});
+          logout();
+        } catch (e) {
+          if (e.unauthorized) logout();
+          else $("warn").textContent = "登出失敗，請檢查連線後重試。";
+        }
+      };
       $("refresh").onclick = () => {
         $("warn").textContent = "";
         refresh();
@@ -656,7 +728,28 @@
           available.slice(0, 50).forEach((r) => selected.add(r.revision));
         draw();
       };
+      function askClear(rows, all = false) {
+        if (!rows.length) return;
+        clearing = all
+          ? { snapshot: data.snapshot }
+          : { revisions: rows.map((r) => r.revision) };
+        $("heading").textContent =
+          "清除" + (all ? "全部" : "") + "推薦 · " + rows.length + " 筆";
+        $("destination").textContent =
+          "清除後無法復原。已下載的音檔、下載紀錄及排隊中的工作都會保留。";
+        $("summary").textContent = "";
+        for (const r of rows)
+          $("summary").append(node("li", r.file || r.query));
+        $("send").textContent = "確認清除";
+        $("send").className = "danger";
+        $("confirm").showModal();
+      }
+      $("clearPicked").onclick = () => askClear(picked());
+      $("clearAll").onclick = () => askClear(data.items, true);
       $("go").onclick = () => {
+        clearing = null;
+        $("send").className = "";
+        $("send").textContent = "確認加入佇列";
         batch = picked();
         if (!batch.length) return;
         $("heading").textContent =
@@ -687,6 +780,11 @@
         $("send").disabled = $("back").disabled = true;
         $("warn").textContent = "";
         try {
+          if (clearing) {
+            await api("clear", clearing);
+            selected.clear();
+            return;
+          }
           await api("downloads", {
             items: batch.map((r) => ({
               candidate_id: r.candidate_id,
@@ -703,6 +801,7 @@
           await refresh();
         }
       };
+      refresh(true);
       setInterval(() => {
         if (data && !document.hidden) refresh();
       }, 3000);

@@ -1,0 +1,107 @@
+"""Local SQLite state. Search results and transfer queues stay in memory."""
+import hashlib
+import hmac
+import json
+import secrets
+import sqlite3
+import time
+
+from aiohttp import web
+
+MAX_AGE = 30 * 86400
+
+
+class Store:
+    def __init__(self, path, owner_token, demo):
+        self.db = sqlite3.connect(str(path))
+        self.key = (owner_token or "").encode()
+        self.cookie = "slsk_demo_session" if demo else "slsk_session"
+        self.db.executescript("""
+            CREATE TABLE IF NOT EXISTS recommendations (
+                id INTEGER PRIMARY KEY, sid TEXT UNIQUE NOT NULL,
+                revision TEXT UNIQUE NOT NULL, payload TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS sessions (
+                digest TEXT PRIMARY KEY, expires INTEGER NOT NULL
+            );
+        """)
+
+    async def close(self, app):
+        self.db.close()
+
+    def save(self, job, rec, revision):
+        pub = job["public"]
+        cid = rec["candidate_id"]
+        row = dict(search_id=pub["search_id"], query=pub["query"], revision=revision,
+                   created_at=int(time.time()), **rec, **(job["rows"][cid] if cid else {}))
+        with self.db:
+            self.db.execute("INSERT OR REPLACE INTO recommendations(sid,revision,payload) VALUES(?,?,?)",
+                            (row["search_id"], revision, json.dumps(row, ensure_ascii=False)))
+
+    def items(self):
+        for payload, in self.db.execute("SELECT payload FROM recommendations ORDER BY id DESC"):
+            yield json.loads(payload)
+
+    def snapshot(self):
+        return hashlib.sha256("".join(r[0] for r in self.db.execute(
+            "SELECT revision FROM recommendations ORDER BY id")).encode()).hexdigest()
+
+    def remove(self, data):
+        if not isinstance(data, dict):
+            raise web.HTTPBadRequest(text="請指定要清除的項目")
+        with self.db:
+            if set(data) == {"snapshot"}:
+                if self.snapshot() != data["snapshot"]:
+                    raise web.HTTPConflict(text="清單已變更，請重新確認")
+                ids = [r[0] for r in self.db.execute("SELECT sid FROM recommendations")]
+                self.db.execute("DELETE FROM recommendations")
+            elif set(data) == {"revisions"}:
+                revs = data["revisions"]
+                if not isinstance(revs, list) or not 1 <= len(revs) <= 50 or not all(
+                        isinstance(r, str) for r in revs):
+                    raise web.HTTPBadRequest(text="請選取 1 到 50 筆")
+                ids = []
+                for rev in revs:
+                    found = self.db.execute("SELECT sid FROM recommendations WHERE revision=?", (rev,)).fetchone()
+                    if not found:
+                        raise web.HTTPConflict(text="推薦已變更，請重新確認")
+                    ids.append(found[0])
+                    self.db.execute("DELETE FROM recommendations WHERE revision=?", (rev,))
+            else:
+                raise web.HTTPBadRequest(text="清除條件不正確")
+        return ids
+
+    def digest(self, value):
+        return hmac.new(self.key, value.encode(), hashlib.sha256).hexdigest()
+
+    def authorized(self, request):
+        raw = request.cookies.get(self.cookie)
+        if not raw or not self.key or request.headers.get("X-Slsk-Review") != "1":
+            return False
+        return bool(self.db.execute("SELECT 1 FROM sessions WHERE digest=? AND expires>?",
+                                    (self.digest(raw), int(time.time()))).fetchone())
+
+    async def login(self, request):
+        # Only a valid owner bearer token may mint a session.
+        data = await request.json()
+        if not isinstance(data, dict) or data.get("secure") not in (True, False):
+            raise web.HTTPBadRequest(text="Invalid session request")
+        now = int(time.time())
+        raw = secrets.token_urlsafe(32)
+        with self.db:
+            self.db.execute("DELETE FROM sessions WHERE expires<=? OR digest=?",
+                            (now, self.digest(request.cookies.get(self.cookie, ""))))
+            self.db.execute("INSERT INTO sessions VALUES (?,?)", (self.digest(raw), now + MAX_AGE))
+        res = web.json_response({"ok": True}, headers={"Cache-Control": "no-store"})
+        # The browser's default cookie path retains any reverse proxy prefix.
+        res.set_cookie(self.cookie, raw, httponly=True, samesite="Strict", max_age=MAX_AGE,
+                       secure=request.secure or bool(data["secure"]), path="")
+        return res
+
+    async def logout(self, request):
+        with self.db:
+            self.db.execute("DELETE FROM sessions WHERE digest=?",
+                            (self.digest(request.cookies.get(self.cookie, "")),))
+        res = web.json_response({"ok": True})
+        res.del_cookie(self.cookie, path="")
+        return res

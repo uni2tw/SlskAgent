@@ -14,6 +14,7 @@ from swagger_ui_bundle import swagger_ui_path
 
 from aiohttp import web
 from review import Review, review_page
+from storage import Store
 from slsk_search_py38 import BASE, AUDIO, SlskSearcher, display, validate, progress
 
 VERSIONS = {
@@ -163,7 +164,9 @@ class Service:
             raise web.HTTPBadRequest(text="Invalid candidate for this search")
         reason = field(data, "reason", 500)
         rec = dict(candidate_id=cid, reason=reason)
-        job["revision"] = secrets.token_hex(8)
+        revision = secrets.token_hex(8)
+        self.store.save(job, rec, revision)
+        job["revision"] = revision
         job["public"]["recommendation"] = rec
         print("\nAgent 建議（僅文字）", cid or "無合適候選", reason, flush=True)
         return web.json_response(rec)
@@ -269,11 +272,12 @@ async def documentation(request):
                             headers=headers)
 
 
-def make_app(service, token, owner_token=None):
+def make_app(service, token, owner_token=None, db_path=":memory:"):
     if owner_token == token:
         raise ValueError("owner.token must differ from agent.token")
+    store = service.store = Store(db_path, owner_token, service.demo)
     review = Review(service)
-    owner_handlers = (review.listing, review.approve)
+    owner_handlers = (review.listing, review.approve, review.clear, store.login, store.logout)
 
     @web.middleware
     async def guard(request, handler):
@@ -282,7 +286,10 @@ def make_app(service, token, owner_token=None):
         supplied = request.headers.get("Authorization", "")
         try:
             expected = owner_token if handler in owner_handlers else token
-            if not expected or not secrets.compare_digest(supplied.encode(), ("Bearer " + expected).encode()):
+            valid = expected and secrets.compare_digest(supplied.encode(), ("Bearer " + expected).encode())
+            if not supplied and handler in owner_handlers and handler != store.login:
+                valid = store.authorized(request)
+            if not valid:
                 raise web.HTTPUnauthorized(text="Bearer token required")
             if request.method == "POST" and request.content_type != "application/json":
                 raise web.HTTPUnsupportedMediaType(text="Use application/json")
@@ -299,11 +306,15 @@ def make_app(service, token, owner_token=None):
     app.add_routes([web.get("/recommendations", review_page),
                     web.get("/recommendations/", review_page),
                     web.get("/review/items", review.listing, allow_head=False),
+                    web.post("/review/session", store.login),
+                    web.post("/review/logout", store.logout),
+                    web.post("/review/clear", review.clear),
                     web.post("/review/downloads", review.approve)])
     app.add_routes([web.post("/searches", service.start),
                     web.get("/searches/{sid}", service.results),
                     web.post("/searches/{sid}/recommendation", service.recommend)])
     app.on_cleanup.append(service.close)
+    app.on_cleanup.append(store.close)
     return app
 
 
@@ -329,7 +340,8 @@ async def startup(args):
         client = SlskSearcher(allow_download=True)
         await client.__aenter__()
     service = Service(client, args.demo)
-    app = make_app(service, token, owner_token)
+    db_path = BASE / ("review-demo.sqlite3" if args.demo else "review.sqlite3")
+    app = make_app(service, token, owner_token, db_path)
     if client:
         app.on_cleanup.append(stop_callback(client))
     if sys.stdin is not None and sys.stdin.isatty():

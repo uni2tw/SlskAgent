@@ -8,6 +8,11 @@ from server import startup, Service, make_app, demo_rows
 
 class ReviewTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
+        import tempfile
+        from pathlib import Path
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name)
         self.backend = AsyncMock()
         self.backend.search.return_value = demo_rows()
         self.backend.download.return_value = "Blue Sky.flac"
@@ -62,8 +67,10 @@ class ReviewTests(unittest.IsolatedAsyncioTestCase):
                                json={"candidate_id": second["candidate_id"], "reason": "changed"})
         self.assertEqual(await self.submit(first, second), 409)
         self.service.job(first["search_id"])["created"] -= 1810
-        self.assertEqual(await self.submit(first), 409)
-        self.backend.download.assert_not_called()
+        self.service.prune()
+        self.assertEqual(await self.submit(first), 202)
+        await self.service.download_task
+        self.backend.download.assert_awaited_once()
 
     async def test_null_and_duplicate(self):
         self.assertEqual(await self.submit(await self.create(None)), 409)
@@ -81,7 +88,7 @@ class ReviewTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.backend.download.await_count, 3)
 
     async def test_default_startup_without_console(self):
-        with patch("server.read_key", side_effect=["agent", "owner"]), \
+        with patch("server.BASE", self.tmp), patch("server.read_key", side_effect=["agent", "owner"]), \
                 patch("server.sys.stdin", None), patch("server.SlskSearcher") as factory:
             factory.return_value.__aenter__.return_value = self.backend
             app = await startup(SimpleNamespace(demo=False))
@@ -97,3 +104,51 @@ class ReviewTests(unittest.IsolatedAsyncioTestCase):
         await self.service.download_task
         self.backend.download.assert_not_called()
         self.assertEqual((await self.listing())["transfers"][0]["state"], "simulated")
+
+    async def test_restart_restore_and_download(self):
+        path = self.tmp / "state.sqlite3"
+        await self.client.close()
+        for attempt in range(2):
+            self.service = Service(self.backend, False)
+            self.client = TestClient(TestServer(make_app(self.service, "agent", "owner", path)))
+            await self.client.start_server()
+            if not attempt:
+                row = await self.create()
+                await self.client.close()
+            else:
+                self.assertEqual((await self.listing())["items"], [row])
+                self.assertEqual(await self.submit(row), 202)
+                await self.service.download_task
+                self.backend.download.assert_awaited_once()
+
+    async def test_clear_and_concurrent_change(self):
+        first = await self.create()
+        old = (await self.listing())["snapshot"]
+        other = await self.create(None)
+        async def clear(payload):
+            return (await self.client.post("/review/clear", headers=self.owner, json=payload)).status
+        self.assertEqual(await clear({"snapshot": old}), 409)
+        self.assertEqual(await clear({"revisions": [other["revision"], "stale"]}), 409)
+        self.assertEqual(len((await self.listing())["items"]), 2)
+        self.assertEqual(await clear({"revisions": [first["revision"]]}), 200)
+        self.assertEqual(await self.submit(first), 409)
+        self.assertNotIn("recommendation", self.service.job(first["search_id"])["public"])
+        self.assertEqual(await clear({"snapshot": (await self.listing())["snapshot"]}), 200)
+        self.assertEqual((await self.listing())["items"], [])
+
+    async def test_session(self):
+        for route in ("session", "clear", "logout"):
+            resp = await self.client.post("/review/"+route, headers=self.agent, json={})
+            self.assertEqual(resp.status, 401)
+        resp = await self.client.post("/review/session", headers=self.owner, json={"secure": False})
+        cookie = resp.cookies["slsk_session"]
+        self.assertTrue(cookie["httponly"])
+        self.assertEqual(cookie["samesite"], "Strict")
+        self.assertEqual(int(cookie["max-age"]), 2592000)
+        headers = {"Cookie": "slsk_session="+cookie.value}
+        self.assertEqual((await self.client.get("/review/items", headers=headers)).status, 401)
+        headers["X-Slsk-Review"] = "1"
+        self.assertEqual((await self.client.get("/review/items", headers=headers)).status, 200)
+        self.assertEqual((await self.client.post("/review/session", headers=headers, json={"secure":False})).status, 401)
+        self.assertEqual((await self.client.post("/review/logout", headers=headers, json={})).status, 200)
+        self.assertEqual((await self.client.get("/review/items", headers=headers)).status, 401)
