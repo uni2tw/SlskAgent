@@ -5,6 +5,7 @@ import async_timeout
 import json
 import math
 import os
+import re
 import secrets
 import sys
 from contextlib import suppress
@@ -12,6 +13,7 @@ from dataclasses import dataclass
 from pathlib import Path, PureWindowsPath
 
 from aioslsk.client import SoulSeekClient
+from aioslsk.naming import NamingStrategy
 from aioslsk.settings import Settings
 
 BASE = Path(__file__).resolve().parent
@@ -39,6 +41,21 @@ def positive(value):
 
 def display(value):
     return "".join(c if c.isprintable() else "?" for c in value)
+
+
+def track_name(remote):
+    name = PureWindowsPath(remote)
+    stem = re.sub(r"^[0-9]{1,3}[ ._-]+", "", name.stem)
+    return (stem or name.stem) + name.suffix
+
+
+class TrackNumber(NamingStrategy):
+    def __init__(self, remote, number):
+        self.remote = remote
+        self.name = f"{number:02d}_{track_name(remote)}"
+
+    def apply(self, remote_path, local_dir, local_filename):
+        return local_dir, self.name if remote_path == self.remote else local_filename
 
 
 def validate(item):
@@ -111,7 +128,7 @@ class SlskSearcher:
                     free_slots=r.has_free_slots, speed=r.avg_speed, queue_size=r.queue_size)
         return sorted(unique.values(), key=lambda x: -x["size"])
 
-    async def download(self, item, *, timeout=1800, on_progress=None):
+    async def download(self, item, *, timeout=1800, on_progress=None, track=None):
         """Download one audio result. on_progress is a synchronous callback."""
         if self.allow_download is not True:
             raise PermissionError("下載未開啟，請設定 allow_download=True")
@@ -121,6 +138,13 @@ class SlskSearcher:
             self.directory.mkdir(parents=True, exist_ok=True)
             manager = self.client.transfers
             t = None
+            rule = None
+            if track is not None:
+                if type(track) is not int or track < 1:
+                    raise ValueError("曲號須為正整數")
+                rule = TrackNumber(item["file"], track)
+                # After the default name, before aioslsk's duplicate numbering.
+                self.client.shares.naming_strategies.insert(1, rule)
             try:
                 async with async_timeout.timeout(seconds):
                     t = await manager.download(item["user"], item["file"])
@@ -138,6 +162,8 @@ class SlskSearcher:
                             return path
                         await asyncio.sleep(0.5)
             finally:
+                if rule is not None:
+                    self.client.shares.naming_strategies.remove(rule)
                 if t is not None and not t.is_finalized():
                     await manager.abort(t)
 

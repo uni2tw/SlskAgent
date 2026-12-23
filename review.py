@@ -2,7 +2,7 @@
 import asyncio
 from pathlib import Path
 from aiohttp import web
-from slsk_search_py38 import BASE, display
+from slsk_search_py38 import BASE, display, track_name
 
 
 async def review_page(request):
@@ -31,7 +31,9 @@ class Review:
     async def listing(self, request):
         return web.json_response(dict(enabled=True, demo=self.service.demo,
                                       snapshot=self.service.store.snapshot(),
-                                      items=list(self.service.store.items()), transfers=list(self.transfers.values())),
+                                      items=[dict(r, track_name=track_name(r["file"]) if r["candidate_id"] else None)
+                                             for r in self.service.store.items()],
+                                      transfers=list(self.transfers.values())),
                                  headers={"Cache-Control": "no-store"})
 
     async def approve(self, request):
@@ -41,6 +43,9 @@ class Review:
         items = data.get("items") if isinstance(data, dict) else None
         if not isinstance(items, list) or not 1 <= len(items) <= 50:
             raise web.HTTPBadRequest(text="請選取 1 到 50 筆")
+        start = data.get("start_number")
+        if start is not None and (type(start) is not int or not 1 <= start <= 999):
+            raise web.HTTPBadRequest(text="起始曲號須為 1 至 999 的整數")
         lookup = {r["candidate_id"]: r for r in self.service.store.items() if r["candidate_id"]}
         staged = {}
         identities = {(v["user"], v["file"]) for v in self.transfers.values()
@@ -57,7 +62,9 @@ class Review:
             staged[cid] = r
         # No await between validation and enqueue. Keep the approved snapshot
         # even if a later recommendation changes or its search expires.
-        for cid, r in staged.items():
+        for i, (cid, r) in enumerate(staged.items()):
+            if start is not None:
+                r = dict(r, track=start + i, target=f"{start+i:02d}_{track_name(r['file'])}")
             self.transfers[cid] = dict(r, state="queued", received=0, speed=0)
             self.queue.put_nowait((cid, dict(r)))
         if not self.service.download_task or self.service.download_task.done():
@@ -78,7 +85,7 @@ class Review:
                         t.update(state="active", received=step * row["size"] // 6)
                     t.update(state="simulated")
                 else:
-                    path = await self.service.client.download(row, on_progress=update)
+                    path = await self.service.client.download(row, on_progress=update, track=row.get("track"))
                     t.update(state="complete", received=row["size"], saved=Path(path).name)
             except Exception as exc:
                 t.update(state="failed", error=display(str(exc)) or type(exc).__name__)

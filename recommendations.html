@@ -280,6 +280,24 @@
         color: inherit;
         width: min(550px, 94%);
       }
+      #start {
+        width: 5em;
+        padding: 6px;
+        font: inherit;
+      }
+      #options label {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        margin: 4px;
+      }
+      #summary button {
+        padding: 3px 10px;
+        margin-right: 5px;
+      }
+      #summary strong {
+        color: #096b60;
+      }
       dialog::backdrop {
         background: #112c3d80;
       }
@@ -422,6 +440,14 @@
     <dialog id="confirm">
       <h2 id="heading">確認下載</h2>
       <p id="destination"></p>
+      <div id="options">
+        <label><input type="checkbox" id="numbered" checked />重新編號</label>
+        <label
+          >起始曲號
+          <input id="start" type="number" required min="1" max="999" value="1"
+        /></label>
+        <div>依勾選順序排列，可用箭頭調整。同名檔案會另加序號。</div>
+      </div>
       <ol id="summary"></ol>
       <div class="end">
         <button id="back" class="alt">返回清單</button
@@ -494,7 +520,10 @@
         if (!r.ok) throw Error(result.error || "請求失敗");
         return result;
       }
-      const picked = () => available.filter((x) => selected.has(x.revision));
+      const picked = () =>
+        Array.from(selected, (id) =>
+          available.find((x) => x.revision === id),
+        ).filter(Boolean);
       function update() {
         const rows = picked();
         $("all").checked = rows.length > 0 && rows.length === available.length;
@@ -638,6 +667,8 @@
               );
             }
             if (t.error) box.append(node("div", t.error, "bad"));
+            if (t.target && !t.saved)
+              box.append(node("div", "預計檔名　" + t.target));
             if (t.saved) box.append(node("div", "已存入 downloads/" + t.saved));
           }
           if (id) {
@@ -730,6 +761,7 @@
       };
       function askClear(rows, all = false) {
         if (!rows.length) return;
+        $("options").hidden = true;
         clearing = all
           ? { snapshot: data.snapshot }
           : { revisions: rows.map((r) => r.revision) };
@@ -761,22 +793,51 @@
           ? "示範模式不會寫入音檔。"
           : "請確認你有權下載以下檔案。音檔會存到伺服器的 downloads/ 目錄。";
         $("summary").textContent = "";
-        batch.forEach((r) => {
+        $("options").hidden = false;
+        $("start").value = 1;
+        preview();
+        $("confirm").showModal();
+      };
+      function preview() {
+        const numbered = $("numbered").checked;
+        $("start").disabled = !numbered;
+        const start = $("start").valueAsNumber;
+        $("summary").textContent = "";
+        batch.forEach((r, i) => {
           const li = node("li");
-          li.style.overflowWrap = "anywhere";
+          const name = numbered
+            ? $("start").validity.valid
+              ? String(start + i).padStart(2, "0") + "_" + r.track_name
+              : "請輸入 1 至 999 的整數"
+            : r.file.split(/[\\/]/).pop();
+          for (const offset of [-1, 1]) {
+            const j = i + offset;
+            const btn = node("button", offset < 0 ? "↑" : "↓", "alt");
+            btn.title =
+              (offset < 0 ? "上移" : "下移") + "第 " + (i + 1) + " 筆";
+            btn.disabled = j < 0 || j >= batch.length;
+            btn.onclick = () => {
+              [batch[i], batch[j]] = [batch[j], batch[i]];
+              preview();
+              $("summary").children[j].scrollIntoView({ block: "nearest" });
+            };
+            li.append(btn);
+          }
           li.append(
+            node("strong", name),
             node("div", r.file),
             node("small", r.user + " · " + size(r.size)),
           );
           $("summary").append(li);
         });
-        $("confirm").showModal();
-      };
+      }
+      $("numbered").onchange = $("start").oninput = preview;
       $("back").onclick = () => $("confirm").close();
       $("confirm").oncancel = (e) => {
         if ($("send").disabled) e.preventDefault();
       };
       $("send").onclick = async () => {
+        if (!clearing && !$("start").reportValidity()) return;
         $("send").disabled = $("back").disabled = true;
         $("warn").textContent = "";
         try {
@@ -786,6 +847,9 @@
             return;
           }
           await api("downloads", {
+            start_number: $("numbered").checked
+              ? $("start").valueAsNumber
+              : null,
             items: batch.map((r) => ({
               candidate_id: r.candidate_id,
               revision: r.revision,

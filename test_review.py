@@ -7,6 +7,43 @@ from server import startup, Service, make_app, demo_rows
 
 
 class ReviewTests(unittest.IsolatedAsyncioTestCase):
+    async def test_track_order(self):
+        first, second = await self.create(), await self.create(1)
+        items = [dict(candidate_id=r["candidate_id"], revision=r["revision"])
+                 for r in (second, first)]
+        for start in (False, -1, 0, 1.5, 1000, "2", 8):
+            resp = await self.client.post("/review/downloads", headers=self.owner,
+                                          json=dict(items=items, start_number=start))
+            self.assertEqual(resp.status, 202 if start == 8 and type(start) is int else 400)
+        await self.service.download_task
+        self.assertEqual([c.kwargs["track"] for c in self.backend.download.await_args_list], [8, 9])
+        self.assertEqual([x["target"] for x in (await self.listing())["transfers"]],
+                         ["08_" + second["track_name"], "09_" + first["track_name"]])
+
+    async def test_local_names(self):
+        from aioslsk.naming import DefaultNamingStrategy, NumberDuplicateStrategy, chain_strategies
+        from slsk_search_py38 import SlskSearcher, track_name
+        rules = [DefaultNamingStrategy(), NumberDuplicateStrategy()]
+        searcher = SlskSearcher(base=self.tmp, allow_download=True)
+        async def download(user, remote):
+            folder, name = chain_strategies(rules, remote, str(searcher.directory))
+            local = searcher.directory / name
+            with local.open("xb") as f:
+                f.write(b"test")
+            return SimpleNamespace(local_path=local, is_finalized=lambda: True,
+                                   state=SimpleNamespace(VALUE=SimpleNamespace(name="COMPLETE")))
+        searcher.client = SimpleNamespace(shares=SimpleNamespace(naming_strategies=rules),
+                                          transfers=SimpleNamespace(download=download))
+        for track, remote, expected in [(1, "03_song1.mp3", "01_song1.mp3"),
+                                        (2, "07_song2.mp3", "02_song2.mp3"),
+                                        (1, "03_song1.mp3", "01_song1 (1).mp3"),
+                                        (None, "03_song1.mp3", "03_song1.mp3")]:
+            path = await searcher.download(dict(user="test", file="Album\\" + remote, size=4), track=track)
+            self.assertEqual(path.name, expected)
+            self.assertEqual(len(rules), 2)
+        self.assertEqual(track_name("1984 - Song.FLAC"), "1984 - Song.FLAC")
+        self.assertEqual(track_name("01. 歌曲.FLAC"), "歌曲.FLAC")
+
     async def asyncSetUp(self):
         import tempfile
         from pathlib import Path
