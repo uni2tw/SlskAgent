@@ -2,7 +2,7 @@
   "openapi": "3.0.3",
   "info": {
     "title": "SlskAgent",
-    "version": "1.0.0",
+    "version": "1.1.0",
     "description": "按 Authorize 貼上 Token 本身，無須加 Bearer。先 POST 搜尋，再將 search_id 填入 GET 的 sid。推薦不會啟動下載。"
   },
   "servers": [
@@ -132,6 +132,25 @@
                         "reason": {
                           "type": "string",
                           "maxLength": 500
+                        },
+                        "playlist": {
+                          "type": "string",
+                          "minLength": 1,
+                          "maxLength": 100,
+                          "description": "歌單名稱。同一批使用相同名稱，僅用於分組。"
+                        },
+                        "suggested_order": {
+                          "type": "integer",
+                          "minimum": 1,
+                          "maximum": 9999,
+                          "description": "歌單內的播放順序，從 1 開始，與來源檔案曲號無關。"
+                        },
+                        "suggested_filename": {
+                          "type": "string",
+                          "minLength": 1,
+                          "maxLength": 120,
+                          "description": "實際檔名主體，預設「曲名 - 歌手」，保留指定版本。勿傳模板、路徑、曲號或副檔名。最多 230 UTF-8 bytes，不確定時省略。",
+                          "example": "Blue Sky - Sample Band"
                         }
                       },
                       "required": [
@@ -324,6 +343,25 @@
                         "reason": {
                           "type": "string",
                           "maxLength": 500
+                        },
+                        "playlist": {
+                          "type": "string",
+                          "minLength": 1,
+                          "maxLength": 100,
+                          "description": "歌單名稱。同一批使用相同名稱，僅用於分組。"
+                        },
+                        "suggested_order": {
+                          "type": "integer",
+                          "minimum": 1,
+                          "maximum": 9999,
+                          "description": "歌單內的播放順序，從 1 開始，與來源檔案曲號無關。"
+                        },
+                        "suggested_filename": {
+                          "type": "string",
+                          "minLength": 1,
+                          "maxLength": 120,
+                          "description": "實際檔名主體，預設「曲名 - 歌手」，保留指定版本。勿傳模板、路徑、曲號或副檔名。最多 230 UTF-8 bytes，不確定時省略。",
+                          "example": "Blue Sky - Sample Band"
                         }
                       },
                       "required": [
@@ -369,7 +407,7 @@
     "/searches/{sid}/recommendation": {
       "post": {
         "operationId": "recommendAudio",
-        "description": "Save a candidate from this search or null with a reason. Does not start a download.",
+        "description": "每首歌提交一次推薦，不會開始下載。多首歌請用同一 playlist，依使用者指定順序或建議播放順序填 suggested_order。能確認曲名與歌手時，依使用者指定格式填 suggested_filename，預設「曲名 - 歌手」。再次提交會取代這次搜尋的整筆推薦。",
         "responses": {
           "200": {
             "description": "Success",
@@ -385,6 +423,25 @@
                     "reason": {
                       "type": "string",
                       "maxLength": 500
+                    },
+                    "playlist": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 100,
+                      "description": "歌單名稱。同一批使用相同名稱，僅用於分組。"
+                    },
+                    "suggested_order": {
+                      "type": "integer",
+                      "minimum": 1,
+                      "maximum": 9999,
+                      "description": "歌單內的播放順序，從 1 開始，與來源檔案曲號無關。"
+                    },
+                    "suggested_filename": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 120,
+                      "description": "實際檔名主體，預設「曲名 - 歌手」，保留指定版本。勿傳模板、路徑、曲號或副檔名。最多 230 UTF-8 bytes，不確定時省略。",
+                      "example": "Blue Sky - Sample Band"
                     }
                   },
                   "required": [
@@ -436,6 +493,25 @@
                   "reason": {
                     "type": "string",
                     "maxLength": 500
+                  },
+                  "playlist": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 100,
+                    "description": "歌單名稱。同一批使用相同名稱，僅用於分組。"
+                  },
+                  "suggested_order": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 9999,
+                    "description": "歌單內的播放順序，從 1 開始，與來源檔案曲號無關。"
+                  },
+                  "suggested_filename": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 120,
+                    "description": "實際檔名主體，預設「曲名 - 歌手」，保留指定版本。勿傳模板、路徑、曲號或副檔名。最多 230 UTF-8 bytes，不確定時省略。",
+                    "example": "Blue Sky - Sample Band"
                   }
                 },
                 "required": [
@@ -446,7 +522,10 @@
               },
               "example": {
                 "candidate_id": "REPLACE_WITH_CANDIDATE_ID",
-                "reason": "歌手與曲名相符"
+                "reason": "歌手與曲名相符",
+                "playlist": "週末歌單",
+                "suggested_order": 1,
+                "suggested_filename": "Blue Sky - Sample Band"
               }
             }
           }

@@ -15,7 +15,7 @@ from swagger_ui_bundle import swagger_ui_path
 from aiohttp import web
 from review import Review, review_page
 from storage import Store
-from slsk_search_py38 import BASE, AUDIO, SlskSearcher, display, validate, progress
+from slsk_search_py38 import BASE, AUDIO, SlskSearcher, clean_stem, display, validate, progress
 
 VERSIONS = {
     "live": r"\blive\b|現場|现场|演唱會",
@@ -156,14 +156,28 @@ class Service:
     async def recommend(self, request):
         job = self.job(request.match_info["sid"])
         data = await request.json()
-        if not isinstance(data, dict) or set(data) != {"candidate_id", "reason"}:
-            raise web.HTTPBadRequest(text="Require candidate_id and reason only")
+        required = {"candidate_id", "reason"}
+        optional = {"playlist", "suggested_order", "suggested_filename"}
+        if not isinstance(data, dict) or not required <= data.keys() <= required | optional:
+            raise web.HTTPBadRequest(text="Require candidate_id and reason. Unknown fields are not allowed.")
         cid = data["candidate_id"]
         if job["public"]["status"] != "done" or (cid is not None and
                 (not isinstance(cid, str) or cid not in job["rows"])):
             raise web.HTTPBadRequest(text="Invalid candidate for this search")
         reason = field(data, "reason", 500)
         rec = dict(candidate_id=cid, reason=reason)
+        if "playlist" in data:
+            rec["playlist"] = field(data, "playlist", 100)
+        if "suggested_order" in data:
+            order = data["suggested_order"]
+            if type(order) is not int or not 1 <= order <= 9999:
+                raise web.HTTPBadRequest(text="suggested_order must be an integer from 1 to 9999")
+            rec["suggested_order"] = order
+        if "suggested_filename" in data:
+            try:
+                rec["suggested_filename"] = clean_stem(data["suggested_filename"])
+            except ValueError as exc:
+                raise web.HTTPBadRequest(text=str(exc))
         revision = secrets.token_hex(8)
         self.store.save(job, rec, revision)
         job["revision"] = revision
@@ -293,6 +307,9 @@ def make_app(service, token, owner_token=None, db_path=":memory:"):
                 raise web.HTTPUnauthorized(text="Bearer token required")
             if request.method == "POST" and request.content_type != "application/json":
                 raise web.HTTPUnsupportedMediaType(text="Use application/json")
+            if handler == review.approve:
+                # Up to 50 approved names, including JSON-escaped Unicode.
+                request = request.clone(client_max_size=65536)
             return await handler(request)
         except web.HTTPException as err:
             return web.json_response({"error": err.text}, status=err.status)

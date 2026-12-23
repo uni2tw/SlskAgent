@@ -49,10 +49,38 @@ def track_name(remote):
     return (stem or name.stem) + name.suffix
 
 
-class TrackNumber(NamingStrategy):
-    def __init__(self, remote, number):
+def clean_stem(value):
+    """Only a display name, never a directory or an extension."""
+    if not isinstance(value, str) or len(value) > 120 or not value.isprintable():
+        raise ValueError("檔名請使用 1 至 120 個可顯示的字元")
+    stem = re.sub(r'[<>:"/\\|?*]', "_", value).strip().rstrip(". ")
+    while stem.lower().endswith(AUDIO):
+        stem = stem.rsplit(".", 1)[0].rstrip(". ")
+    if not stem or len(stem.encode("utf-8")) > 230:
+        raise ValueError("檔名不可空白，且 UTF-8 長度須在 230 bytes 內")
+    device = stem.partition(".")[0].rstrip().upper()
+    if device in {"AUX", "PRN", "NUL", "CON", "CONIN$", "CONOUT$"} or re.fullmatch(
+            r"(COM|LPT)[0-9¹²³]", device):
+        stem = "_" + stem
+    if len(stem) > 120 or len(stem.encode("utf-8")) > 230:
+        raise ValueError("檔名過長")
+    return stem
+
+
+def local_name(remote, number=None, stem=None):
+    path = PureWindowsPath(remote)
+    if number is not None and (type(number) is not int or number < 1):
+        raise ValueError("曲號須為正整數")
+    name = path.name if number is None else track_name(remote)
+    if stem is not None:
+        name = clean_stem(stem) + path.suffix
+    return name if number is None else f"{number:02d}_{name}"
+
+
+class LocalName(NamingStrategy):
+    def __init__(self, remote, number, stem):
         self.remote = remote
-        self.name = f"{number:02d}_{track_name(remote)}"
+        self.name = local_name(remote, number, stem)
 
     def apply(self, remote_path, local_dir, local_filename):
         return local_dir, self.name if remote_path == self.remote else local_filename
@@ -128,7 +156,7 @@ class SlskSearcher:
                     free_slots=r.has_free_slots, speed=r.avg_speed, queue_size=r.queue_size)
         return sorted(unique.values(), key=lambda x: -x["size"])
 
-    async def download(self, item, *, timeout=1800, on_progress=None, track=None):
+    async def download(self, item, *, timeout=1800, on_progress=None, track=None, stem=None):
         """Download one audio result. on_progress is a synchronous callback."""
         if self.allow_download is not True:
             raise PermissionError("下載未開啟，請設定 allow_download=True")
@@ -139,10 +167,8 @@ class SlskSearcher:
             manager = self.client.transfers
             t = None
             rule = None
-            if track is not None:
-                if type(track) is not int or track < 1:
-                    raise ValueError("曲號須為正整數")
-                rule = TrackNumber(item["file"], track)
+            if track is not None or stem is not None:
+                rule = LocalName(item["file"], track, stem)
                 # After the default name, before aioslsk's duplicate numbering.
                 self.client.shares.naming_strategies.insert(1, rule)
             try:

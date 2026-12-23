@@ -295,6 +295,21 @@
         padding: 3px 10px;
         margin-right: 5px;
       }
+      #summary input {
+        display: block;
+        width: 100%;
+        padding: 7px 9px;
+        border-radius: 6px;
+        border: 1px solid #acc5ca;
+        margin: 6px 0;
+      }
+      #summary input:invalid {
+        border-color: #ae352d;
+      }
+      #summary li {
+        padding: 6px 0;
+        border-bottom: 1px solid #dde9e9;
+      }
       #summary strong {
         color: #096b60;
       }
@@ -441,14 +456,20 @@
       <h2 id="heading">確認下載</h2>
       <p id="destination"></p>
       <div id="options">
+        <label
+          ><input type="checkbox" id="aiNames" checked />使用 AI 建議檔名</label
+        >
         <label><input type="checkbox" id="numbered" checked />重新編號</label>
         <label
           >起始曲號
           <input id="start" type="number" required min="1" max="999" value="1"
         /></label>
-        <div>依勾選順序排列，可用箭頭調整。同名檔案會另加序號。</div>
+        <div>
+          同歌單依建議曲序排列，可用箭頭調整。檔名可直接修改，不含曲號與副檔名。同名時另加序號。
+        </div>
       </div>
       <ol id="summary"></ol>
+      <div class="bad" id="nameError" role="alert"></div>
       <div class="end">
         <button id="back" class="alt">返回清單</button
         ><button id="send">確認加入佇列</button>
@@ -545,6 +566,21 @@
         failed: "下載失敗",
         simulated: "模擬完成",
       };
+      function ordered(rows) {
+        if (!rows.some((r) => r.suggested_order || r.playlist)) return rows;
+        const groups = new Map();
+        for (const row of rows) {
+          const key = row.playlist || "";
+          if (!groups.has(key)) groups.set(key, []);
+          groups.get(key).push(row);
+        }
+        return Array.from(groups.values()).flatMap((group) =>
+          group.sort(
+            (a, b) =>
+              (a.suggested_order || Infinity) - (b.suggested_order || Infinity),
+          ),
+        );
+      }
       function draw() {
         const history = tab === "history",
           list = $("list");
@@ -631,6 +667,13 @@
           );
           box.append(top);
           const meta = node("div", null, "info");
+          if (r.playlist) meta.append(node("span", "歌單　" + r.playlist));
+          if (r.suggested_order)
+            meta.append(node("span", "建議第 " + r.suggested_order + " 首"));
+          if (r.suggested_filename && !history)
+            box.append(
+              node("div", "AI 建議檔名　" + r.suggested_filename, "reason"),
+            );
           if (id)
             for (const s of [
               size(r.size),
@@ -699,6 +742,7 @@
         try {
           const result = await api("items");
           if (stamp !== epoch) return;
+          result.items = ordered(result.items);
           data = result;
           $("auth").hidden = true;
           $("signout").hidden = $("board").hidden = false;
@@ -761,6 +805,7 @@
       };
       function askClear(rows, all = false) {
         if (!rows.length) return;
+        $("nameError").textContent = "";
         $("options").hidden = true;
         clearing = all
           ? { snapshot: data.snapshot }
@@ -782,7 +827,8 @@
         clearing = null;
         $("send").className = "";
         $("send").textContent = "確認加入佇列";
-        batch = picked();
+        $("nameError").textContent = "";
+        batch = ordered(picked()).map((r) => ({ ...r }));
         if (!batch.length) return;
         $("heading").textContent =
           (data.demo ? "確認模擬下載" : "確認下載") +
@@ -798,6 +844,11 @@
         preview();
         $("confirm").showModal();
       };
+      function chosenStem(r) {
+        return (
+          r.edit ?? ($("aiNames").checked ? r.suggested_filename : undefined)
+        );
+      }
       function preview() {
         const numbered = $("numbered").checked;
         $("start").disabled = !numbered;
@@ -805,11 +856,38 @@
         $("summary").textContent = "";
         batch.forEach((r, i) => {
           const li = node("li");
-          const name = numbered
-            ? $("start").validity.valid
-              ? String(start + i).padStart(2, "0") + "_" + r.track_name
-              : "請輸入 1 至 999 的整數"
-            : r.file.split(/[\\/]/).pop();
+          const original = r.file.split(/[\\/]/).pop();
+          const ext = original.slice(original.lastIndexOf("."));
+          const fallback = numbered ? r.track_name : original;
+          const name = node("strong");
+          const input = node("input");
+          input.type = "text";
+          input.setAttribute("aria-label", "第 " + (i + 1) + " 首檔名");
+          input.placeholder = fallback.slice(0, -ext.length);
+          input.value = chosenStem(r) ?? "";
+          const render = () => {
+            const stem = chosenStem(r);
+            const base = stem ? stem + ext : fallback;
+            name.textContent = numbered
+              ? $("start").validity.valid
+                ? String(start + i).padStart(2, "0") + "_" + base
+                : "請輸入 1 至 999 的整數"
+              : base;
+            const invalid =
+              stem &&
+              (stem !== stem.trim() ||
+                /[<>:"/\\|?*]|\.$/.test(stem) ||
+                Array.from(stem).length > 120 ||
+                new TextEncoder().encode(stem).length > 230);
+            input.setCustomValidity(
+              invalid ? "請使用合法檔名，最多 120 字且不超過 230 bytes" : "",
+            );
+          };
+          input.oninput = () => {
+            r.edit = input.value;
+            render();
+          };
+          render();
           for (const offset of [-1, 1]) {
             const j = i + offset;
             const btn = node("button", offset < 0 ? "↑" : "↓", "alt");
@@ -824,20 +902,33 @@
             li.append(btn);
           }
           li.append(
-            node("strong", name),
+            name,
+            input,
+            node("small", r.playlist || ""),
             node("div", r.file),
             node("small", r.user + " · " + size(r.size)),
           );
           $("summary").append(li);
         });
       }
-      $("numbered").onchange = $("start").oninput = preview;
+      $("aiNames").onchange =
+        $("numbered").onchange =
+        $("start").oninput =
+          preview;
       $("back").onclick = () => $("confirm").close();
       $("confirm").oncancel = (e) => {
         if ($("send").disabled) e.preventDefault();
       };
       $("send").onclick = async () => {
-        if (!clearing && !$("start").reportValidity()) return;
+        if (
+          !clearing &&
+          (!$("start").reportValidity() ||
+            Array.from($("summary").querySelectorAll("input")).some(
+              (e) => !e.reportValidity(),
+            ))
+        )
+          return;
+        $("nameError").textContent = "";
         $("send").disabled = $("back").disabled = true;
         $("warn").textContent = "";
         try {
@@ -853,14 +944,17 @@
             items: batch.map((r) => ({
               candidate_id: r.candidate_id,
               revision: r.revision,
+              filename: chosenStem(r) || null,
             })),
           });
           selected.clear();
           tab = "history";
         } catch (e) {
-          $("warn").textContent = e.message;
+          if (!clearing && !e.unauthorized)
+            $("nameError").textContent = e.message;
+          else $("warn").textContent = e.message;
         } finally {
-          $("confirm").close();
+          if (!$("nameError").textContent) $("confirm").close();
           $("send").disabled = $("back").disabled = false;
           await refresh();
         }

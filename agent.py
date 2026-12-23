@@ -32,6 +32,9 @@ def main():
     rec.add_argument("sid")
     rec.add_argument("candidate_id", help="ID or none")
     rec.add_argument("reason")
+    rec.add_argument("--playlist")
+    rec.add_argument("--suggested-order", type=int)
+    rec.add_argument("--suggested-filename", help="曲名 - 歌手，不含曲號及副檔名")
     a = parser.parse_args()
     if a.op == "search":
         res = call("", dict(query=a.query, artist=a.artist, title=a.title, limit=a.limit))
@@ -46,9 +49,11 @@ def main():
         if a.op == "results":
             res = call("/"+a.sid)
         else:
+            extra = {k: vars(a)[k] for k in ("playlist", "suggested_order", "suggested_filename")
+                     if vars(a)[k] is not None}
             res = call("/"+a.sid+"/recommendation",
                        dict(candidate_id=None if a.candidate_id == "none" else a.candidate_id,
-                            reason=a.reason))
+                            reason=a.reason, **extra))
     print(json.dumps(res, ensure_ascii=False, indent=2))
 
 

@@ -2,7 +2,7 @@
 import asyncio
 from pathlib import Path
 from aiohttp import web
-from slsk_search_py38 import BASE, display, track_name
+from slsk_search_py38 import BASE, clean_stem, display, local_name, track_name
 
 
 async def review_page(request):
@@ -59,12 +59,18 @@ class Review:
             if key in identities:
                 raise web.HTTPConflict(text="同一分享者的相同檔案已選取、已排隊或已完成")
             identities.add(key)
-            staged[cid] = r
+            number = None if start is None else start + len(staged)
+            stem = item.get("filename")
+            try:
+                if stem is not None and clean_stem(stem) != stem:
+                    raise ValueError("請移除副檔名、保留名稱或非法字元")
+                target = local_name(r["file"], number, stem)
+            except ValueError as exc:
+                raise web.HTTPBadRequest(text=str(exc))
+            staged[cid] = dict(r, track=number, stem=stem, target=target)
         # No await between validation and enqueue. Keep the approved snapshot
         # even if a later recommendation changes or its search expires.
-        for i, (cid, r) in enumerate(staged.items()):
-            if start is not None:
-                r = dict(r, track=start + i, target=f"{start+i:02d}_{track_name(r['file'])}")
+        for cid, r in staged.items():
             self.transfers[cid] = dict(r, state="queued", received=0, speed=0)
             self.queue.put_nowait((cid, dict(r)))
         if not self.service.download_task or self.service.download_task.done():
@@ -85,7 +91,7 @@ class Review:
                         t.update(state="active", received=step * row["size"] // 6)
                     t.update(state="simulated")
                 else:
-                    path = await self.service.client.download(row, on_progress=update, track=row.get("track"))
+                    path = await self.service.client.download(row, on_progress=update, track=row["track"], stem=row["stem"])
                     t.update(state="complete", received=row["size"], saved=Path(path).name)
             except Exception as exc:
                 t.update(state="failed", error=display(str(exc)) or type(exc).__name__)

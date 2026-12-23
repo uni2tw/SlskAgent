@@ -7,6 +7,58 @@ from server import startup, Service, make_app, demo_rows
 
 
 class ReviewTests(unittest.IsolatedAsyncioTestCase):
+    async def test_playlist_recommendation(self):
+        row = await self.create()
+        endpoint = "/searches/" + row["search_id"]
+        payload = dict(candidate_id=row["candidate_id"], reason="符合", playlist="本週",
+                       suggested_order=3, suggested_filename="曲名: Live - 歌手.mp3")
+        for bad in (dict(suggested_order=True), dict(suggested_order=0),
+                    dict(suggested_order=10000), dict(suggested_filename=".."),
+                    dict(playlist=""), dict(download=True), dict(suggested_filename="曲"*80)):
+            res = await self.client.post(endpoint+"/recommendation", headers=self.agent,
+                                         json=dict(payload, **bad))
+            self.assertEqual(res.status, 400)
+        res = await self.client.post(endpoint+"/recommendation", headers=self.agent, json=payload)
+        payload["suggested_filename"] = "曲名_ Live - 歌手"
+        self.assertEqual(await res.json(), payload)
+        pub = await (await self.client.get(endpoint, headers=self.agent)).json()
+        self.assertEqual(pub["recommendation"], payload)
+        fresh = (await self.listing())["items"][0]
+        for key, value in payload.items():
+            self.assertEqual(fresh[key], value)
+        self.assertEqual(await self.submit(row), 409)
+        self.backend.download.assert_not_called()
+
+    async def test_manual_filename(self):
+        first, second = await self.create(), await self.create(1)
+        items = [dict(candidate_id=r["candidate_id"], revision=r["revision"],
+                      filename="手動修改") for r in (first, second)]
+        for bad in ("../x", "C:\\temp", "NUL", "x.mp3", "a.", "x\n", 42):
+            items[1]["filename"] = bad
+            res = await self.client.post("/review/downloads", headers=self.owner, json=dict(items=items))
+            self.assertEqual(res.status, 400)
+        self.assertEqual((await self.listing())["transfers"], [])
+        items[1]["filename"] = None
+        res = await self.client.post("/review/downloads", headers=self.owner, json=dict(items=items))
+        self.assertEqual(res.status, 202)
+        await self.service.download_task
+        calls = self.backend.download.await_args_list
+        self.assertEqual(calls[0].kwargs["stem"], "手動修改")
+        self.assertIsNone(calls[1].kwargs["stem"])
+        self.assertEqual((await self.listing())["transfers"][0]["target"], "手動修改.flac")
+
+    async def test_full_batch_chinese_names(self):
+        rows = [dict(candidate_id=str(i), revision=str(i), user="sample", file=str(i)+".mp3",
+                     size=1) for i in range(50)]
+        items = [dict(candidate_id=r["candidate_id"], revision=r["revision"], filename="歌"*70)
+                 for r in rows]
+        with patch.object(self.service.store, "items", return_value=rows):
+            res = await self.client.post("/review/downloads", headers=self.owner,
+                                         json=dict(items=items, start_number=1))
+        self.assertEqual(res.status, 202)
+        await self.service.download_task
+        self.assertEqual(self.backend.download.await_count, 50)
+
     async def test_track_order(self):
         first, second = await self.create(), await self.create(1)
         items = [dict(candidate_id=r["candidate_id"], revision=r["revision"])
@@ -41,6 +93,11 @@ class ReviewTests(unittest.IsolatedAsyncioTestCase):
             path = await searcher.download(dict(user="test", file="Album\\" + remote, size=4), track=track)
             self.assertEqual(path.name, expected)
             self.assertEqual(len(rules), 2)
+        for n, expected in [(None, "歌曲 - 歌手.FLAC"), (1, "01_歌曲 - 歌手.FLAC"),
+                            (1, "01_歌曲 - 歌手 (1).FLAC")]:
+            path = await searcher.download(dict(user="test", file="07_song.FLAC", size=4),
+                                           track=n, stem="歌曲 - 歌手")
+            self.assertEqual(path.name, expected)
         self.assertEqual(track_name("1984 - Song.FLAC"), "1984 - Song.FLAC")
         self.assertEqual(track_name("01. 歌曲.FLAC"), "歌曲.FLAC")
 
