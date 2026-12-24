@@ -3,6 +3,7 @@ import argparse
 import asyncio
 import async_timeout
 import json
+from itertools import count
 import math
 import os
 import re
@@ -81,9 +82,54 @@ class LocalName(NamingStrategy):
     def __init__(self, remote, number, stem):
         self.remote = remote
         self.name = local_name(remote, number, stem)
+        self.part = None
+
+    def targets(self, folder):
+        path = Path(folder) / self.name
+        yield path
+        for i in count(1):
+            yield path.with_name(f"{path.stem} ({i}){path.suffix}")
 
     def apply(self, remote_path, local_dir, local_filename):
-        return local_dir, self.name if remote_path == self.remote else local_filename
+        if remote_path != self.remote:
+            return local_dir, local_filename
+        # aioslsk opens in append mode. Reserve an empty file exclusively so
+        # a stale partial or another process can never supply a resume offset.
+        if self.part is None:
+            for target in self.targets(local_dir):
+                if os.path.lexists(target):
+                    continue
+                part = target.with_name(target.name + ".part")
+                try:
+                    part.touch(exist_ok=False)
+                except FileExistsError:
+                    continue
+                self.part = part
+                break
+        return local_dir, self.part.name
+
+    def discard(self):
+        if self.part is not None:
+            try:
+                self.part.unlink(missing_ok=True)
+            except OSError as exc:
+                print("無法清除暫存檔", self.part, exc, file=sys.stderr)
+
+    def publish(self):
+        # A new file can appear during transfer. Never replace it.
+        for target in self.targets(self.part.parent):
+            try:
+                if os.name == "nt":
+                    self.part.rename(target)
+                else:
+                    # POSIX rename would silently overwrite an existing file.
+                    os.link(self.part, target)
+                    self.discard()
+                return target
+            except FileExistsError:
+                continue
+            except OSError as exc:
+                raise IOError(f"無法完成更名，已保留 {self.part}（{exc}）") from exc
 
 
 def validate(item):
@@ -215,13 +261,12 @@ class SlskSearcher:
             # requeueing so aborting this attempt cannot delete the previous file.
             for old in manager.get_downloads() if hasattr(manager, "get_downloads") else ():
                 if (old.username == item["user"] and old.remote_path == item["file"]
-                        and old.state.VALUE.name == "COMPLETE"):
+                        and old.state.VALUE.name in ("COMPLETE", "FAILED")):
                     old.reset_progress()
-            rule = None
-            if track is not None or stem is not None:
-                rule = LocalName(item["file"], track, stem)
-                # After the default name, before aioslsk's duplicate numbering.
-                self.client.shares.naming_strategies.insert(1, rule)
+            rule = LocalName(item["file"], track, stem)
+            # Last strategy owns both partial and final name collisions.
+            self.client.shares.naming_strategies.append(rule)
+            keep_part = False
             try:
                 async with async_timeout.timeout(seconds):
                     started = loop.time()
@@ -236,8 +281,13 @@ class SlskSearcher:
                         if t.is_finalized():
                             if state != "COMPLETE":
                                 raise RuntimeError(t.fail_reason or state)
+                            keep_part = True
                             path = Path(t.local_path)
+                            if path != rule.part:
+                                raise IOError("下載暫存路徑不符，請檢查傳輸紀錄")
                             warning = verify_size(path, item["size"], t.filesize, t.bytes_transfered)
+                            path = rule.publish()
+                            t.local_path = str(path)
                             if on_progress:
                                 on_progress(Progress(state, t.bytes_transfered, t.filesize,
                                                      t.get_speed(), warning))
@@ -264,11 +314,12 @@ class SlskSearcher:
                         except asyncio.CancelledError:
                             await cleanup
                             raise
+                    if not keep_part:
+                        rule.discard()
                 except Exception as exc:
                     raise StopFailed("無法確認前一筆已中斷，停止切換來源") from exc
                 finally:
-                    if rule is not None:
-                        self.client.shares.naming_strategies.remove(rule)
+                    self.client.shares.naming_strategies.remove(rule)
 
 
 def save(base, results):

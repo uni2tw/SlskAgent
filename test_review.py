@@ -98,7 +98,9 @@ class ReviewTests(unittest.IsolatedAsyncioTestCase):
         async def download(user, remote):
             folder, name = chain_strategies(rules, remote, str(searcher.directory))
             local = searcher.directory / name
-            with local.open("xb") as f:
+            self.assertTrue(name.endswith(".part"))
+            self.assertEqual(local.stat().st_size, 0)
+            with local.open("ab") as f:
                 f.write(b"test")
             return SimpleNamespace(local_path=local, filesize=4, bytes_transfered=4, is_finalized=lambda: True,
                                    state=SimpleNamespace(VALUE=SimpleNamespace(name="COMPLETE")))

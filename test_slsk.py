@@ -7,6 +7,52 @@ from slsk_search_py38 import SlskSearcher, SoulSeekClient, Path, save, asyncio, 
 
 
 class Tests(unittest.IsolatedAsyncioTestCase):
+    async def staged(self):
+        self.s.allow_download = True
+        task = asyncio.create_task(self.s.download(self.row, timeout=3))
+        await asyncio.sleep(.03)
+        t = self.manager.transfers[0]
+        await t.state.initialize()
+        await self.manager._prepare_download_path(t)
+        await t.state.start_transferring()
+        part = Path(t.local_path)
+        self.assertEqual(part.suffix, ".part")
+        self.assertFalse(part.with_suffix("").exists())
+        part.write_bytes(b"abc")
+        t.bytes_transfered = t.filesize = 3
+        return task, t, part
+
+    async def test_collision_during_transfer(self):
+        task, t, part = await self.staged()
+        existing = part.with_suffix("")
+        existing.write_bytes(b"old")
+        await t.state.complete()
+        path = await task
+        self.assertEqual(path.name, "曲目 (1).flac")
+        self.assertEqual(path.read_bytes(), b"abc")
+        self.assertEqual(existing.read_bytes(), b"old")
+        self.assertFalse(part.exists())
+
+    async def test_bad_size_keeps_part(self):
+        task, t, part = await self.staged()
+        part.write_bytes(b"ab")
+        await t.state.complete()
+        with self.assertRaisesRegex(IOError, "part"):
+            await task
+        self.assertEqual(part.read_bytes(), b"ab")
+        self.assertFalse(part.with_suffix("").exists())
+        await self.transfer(False)
+        self.assertEqual(part.read_bytes(), b"ab")
+        self.assertEqual(part.with_suffix("").read_bytes(), b"abc")
+
+    async def test_failure_discards_part(self):
+        task, t, part = await self.staged()
+        await t.state.fail("offline")
+        with self.assertRaisesRegex(RuntimeError, "offline"):
+            await task
+        self.assertFalse(part.exists())
+        self.assertFalse(part.with_suffix("").exists())
+
     async def test_abort_active_transfer(self):
         self.s.allow_download = True
         task = asyncio.create_task(self.s.download(self.row, start_timeout=15))
@@ -16,6 +62,7 @@ class Tests(unittest.IsolatedAsyncioTestCase):
         await self.manager._prepare_download_path(transfer)
         await transfer.state.start_transferring()
         path = Path(transfer.local_path)
+        self.assertEqual(path.name, "曲目.flac.part")
         path.write_bytes(b"a")
         transfer.bytes_transfered = 1
         task.cancel()
