@@ -11,6 +11,73 @@ from server import Service, demo_rows, make_app
 
 
 class PlaylistTests(unittest.IsolatedAsyncioTestCase):
+    async def test_auto_owner_only_and_reset(self):
+        route = "/review/auto-download"
+        self.assertFalse((await self.call("GET", "/review/items"))["auto_download"])
+        await self.call("POST", route, dict(enabled=True), 401, "agent")
+        for bad in (1, "false", None):
+            await self.call("POST", route, dict(enabled=bad), 400)
+        await self.call("POST", route, dict(enabled=True))
+        self.assertTrue((await self.call("GET", "/review/items"))["auto_download"])
+        await self.client.close()
+        await self.start()
+        self.assertFalse((await self.call("GET", "/review/items"))["auto_download"])
+
+    async def test_auto_only_new_sources(self):
+        await self.create()
+        a = await self.search()
+        await self.call("POST", self.sources, dict(recommendations=a[:1]))
+        await self.call("POST", "/review/auto-download", dict(enabled=True))
+        await self.call("POST", self.sources, dict(recommendations=a[1:2]))
+        self.assertEqual(await self.transfers(), [])
+        path = self.tracks[1]+"/recommendations"
+        await self.call("PATCH", self.tracks[1], dict(order=1200, suggested_filename="Sample"))
+        self.backend.download.side_effect = [IOError("offline"), "ok.flac"]
+        await self.call("PUT", path, dict(recommendations=a[1:3]))
+        await self.service.download_task
+        row, = await self.transfers()
+        self.assertTrue(row["automatic"])
+        self.assertEqual((row["track"], row["stem"], row["state"]), (1200, "Sample", "complete"))
+        self.assertEqual(self.backend.download.await_count, 2)
+        await self.call("POST", "/review/auto-download", dict(enabled=False))
+        await self.call("POST", self.tracks[2]+"/recommendations", dict(recommendations=a[:1]))
+        self.assertEqual(len(await self.transfers()), 1)
+
+    async def test_auto_cancel_no_restart(self):
+        await self.create()
+        a = await self.search()
+        await self.call("POST", "/review/auto-download", dict(enabled=True))
+        entered = asyncio.Event()
+
+        async def wait(*args, **kwargs):
+            entered.set()
+            await asyncio.Event().wait()
+
+        self.backend.download.side_effect = wait
+        body = dict(recommendations=a[:2])
+        await self.call("POST", self.sources, body)
+        await asyncio.wait_for(entered.wait(), 1)
+        await self.control("cancel", await self.transfers())
+        await self.service.download_task
+        await self.control("clear", await self.transfers())
+        await self.call("PUT", self.sources, dict(recommendations=[]))
+        await self.call("POST", self.sources, body)
+        self.assertEqual(await self.transfers(), [])
+        self.backend.download.assert_awaited_once()
+
+    async def test_auto_legacy(self):
+        a = await self.search()
+        path = "/searches/"+a[0]["candidate_id"].split("-")[0]+"/recommendation"
+        await self.call("POST", "/review/auto-download", dict(enabled=True))
+        await self.call("POST", path, dict(candidate_id=None, reason="missing"))
+        self.assertEqual(await self.transfers(), [])
+        self.backend.download.return_value = "ok.flac"
+        for _ in range(2):
+            await self.call("POST", path, dict(candidate_id=a[0]["candidate_id"], reason="ok"))
+        await self.service.download_task
+        self.backend.download.assert_awaited_once()
+        self.assertIsNone((await self.transfers())[0]["track"])
+
     async def batch(self, strategy="speed", second=True):
         await self.create()
         candidates = await self.search()

@@ -498,6 +498,10 @@
           </div>
         </div>
         <div id="notice"></div>
+        <label><input type="checkbox" id="autoDownload" autocomplete="off" />
+          收到新推薦後自動下載</label>
+        <div class="muted">適用所有歌單，僅限有權下載的內容。每首首次收到來源時，套用建議曲號與檔名，依速度優先嘗試同批備選。關閉網頁仍有效，重啟服務後關閉。</div>
+        <div id="autoStatus" role="status" class="muted"></div>
         <nav><button id="inbox"></button><button id="history"></button></nav>
         <div id="warn" role="alert"></div>
         <div id="historyActions" hidden>
@@ -595,6 +599,8 @@
         pid = "";
         $("playlist").textContent = "";
         $("missing").checked = false;
+        $("autoDownload").disabled = false;
+        $("autoStatus").textContent = "";
         epoch++;
         token = "";
         data = null;
@@ -687,6 +693,8 @@
       function draw() {
         const history = tab === "history",
           list = $("list");
+        if (!$("autoDownload").disabled)
+          $("autoDownload").checked = data.auto_download;
         $("filters").hidden = history;
         $("historyActions").hidden = !history || !data.transfers.length;
         $("stopAll").disabled = !data.transfers.some(stoppable);
@@ -807,6 +815,7 @@
             );
           box.append(top);
           const meta = node("div", null, "info");
+          if (t?.automatic) meta.append(node("span", "自動下載"));
           if (r.playlist) meta.append(node("span", "歌單　" + r.playlist));
           if (r.suggested_order)
             meta.append(node("span", "建議第 " + r.suggested_order + " 首"));
@@ -940,6 +949,30 @@
         }
         update();
       }
+      $("autoDownload").onchange = async function () {
+        const stamp = ++epoch;
+        this.disabled = true;
+        busy = true;
+        $("autoStatus").textContent = "儲存中…";
+        try {
+          const result = await api("auto-download", { enabled: this.checked });
+          if (epoch !== stamp) return;
+          data.auto_download = result.auto_download;
+          $("autoStatus").textContent = result.auto_download
+            ? "已開啟，不會補下載舊推薦。"
+            : "已關閉。已排隊的工作可在下載紀錄中取消。";
+        } catch (e) {
+          if (epoch !== stamp) return;
+          if (e.unauthorized) return logout();
+          $("autoStatus").textContent = "無法確認設定，請重新載入。" + e.message;
+        } finally {
+          if (stamp === epoch) {
+            this.checked = data.auto_download;
+            this.disabled = busy = false;
+            refresh(true);
+          }
+        }
+      };
       async function refresh(silent = false) {
         if (
           busy ||
@@ -952,6 +985,8 @@
         try {
           const result = await api("items");
           if (stamp !== epoch || $("confirm").open) return;
+          if (data && data.auto_download !== result.auto_download)
+            $("autoStatus").textContent = "";
           result.items = ordered(result.items);
           data = result;
           $("auth").hidden = true;

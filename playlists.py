@@ -222,6 +222,7 @@ class Playlists:
         require(len(sources) <= 20, "每首最多 20 個來源")
         sources.sort(key=lambda s: s["priority"])
         if sources != row["sources"]:
+            first = not row["sources"] and bool(sources)
             for old in row["sources"]:
                 for k in old:
                     row.pop(k, None)
@@ -230,4 +231,6 @@ class Playlists:
                 row.update(sources[0])
             with self.db:
                 write(self.db, row)
+            if first:
+                self.service.review.on_recommendation(row)
         return self.reply(public(row))

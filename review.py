@@ -39,6 +39,28 @@ class Review:
         self.running = None
         self.current = None
 
+        self.auto_download = False
+        self.started_tracks = set()
+
+    async def configure(self, request):
+        data = await request.json()
+        if not isinstance(data, dict) or set(data) != {"enabled"} or type(data["enabled"]) is not bool:
+            raise web.HTTPBadRequest(text="enabled 須為布林值")
+        self.auto_download = data["enabled"]
+        return web.json_response({"auto_download": self.auto_download})
+
+    def on_recommendation(self, row):
+        if not self.auto_download or row["track_id"] in self.started_tracks:
+            return
+        item = dict(candidate_id=row["candidate_id"], revision=row["revision"],
+                    filename=row.get("suggested_filename"),
+                    fallback_ids=[s["candidate_id"] for s in row["sources"][1:]])
+        try:
+            self.enqueue({"items": [item]}, automatic_row=row)
+        except (web.HTTPConflict, web.HTTPBadRequest) as exc:
+            # The recommendation was saved. Keep it available for manual review.
+            print("略過自動下載", row["track_id"], exc.text, flush=True)
+
     async def control(self, request):
         data = await request.json()
         if not isinstance(data, dict) or data.get("action") not in ("cancel", "clear"):
@@ -83,7 +105,7 @@ class Review:
             for source in row["sources"]:
                 source["track_name"] = track_name(source["file"])
             row["track_name"] = row["sources"][0]["track_name"] if row["sources"] else None
-        return web.json_response(dict(enabled=True, demo=self.service.demo,
+        return web.json_response(dict(enabled=True, auto_download=self.auto_download, demo=self.service.demo,
                                       playlists=self.service.store.playlists(),
                                       snapshot=self.service.store.snapshot(),
                                       items=rows,
@@ -91,9 +113,12 @@ class Review:
                                  headers={"Cache-Control": "no-store"})
 
     async def approve(self, request):
+        data = await request.json()
         if self.service.console_busy:
             raise web.HTTPConflict(text="主控台下載中，請稍後再試")
-        data = await request.json()
+        return web.json_response({"accepted": self.enqueue(data)}, status=202)
+
+    def enqueue(self, data, automatic_row=None):
         items = data.get("items") if isinstance(data, dict) else None
         if not isinstance(items, list) or not 1 <= len(items) <= 50:
             raise web.HTTPBadRequest(text="請選取 1 到 50 筆")
@@ -103,7 +128,11 @@ class Review:
         start = data.get("start_number")
         if start is not None and (type(start) is not int or not 1 <= start <= 999):
             raise web.HTTPBadRequest(text="起始曲號須為 1 至 999 的整數")
-        lookup = {r["revision"]: r for r in self.service.store.items() if r["candidate_id"]}
+        if automatic_row is not None:
+            start = automatic_row.get("suggested_order")
+            lookup = {automatic_row["revision"]: automatic_row}
+        else:
+            lookup = {r["revision"]: r for r in self.service.store.items() if r["candidate_id"]}
         staged = {}
         identities = set()
         for v in self.transfers.values():
@@ -148,11 +177,12 @@ class Review:
         # No await between validation and enqueue. Keep the approved snapshot
         # even if a later recommendation changes or its search expires.
         for tid, r in staged.items():
-            self.transfers[tid] = dict(r, state="queued", received=0, speed=0)
+            self.started_tracks.add(tid)
+            self.transfers[tid] = dict(r, automatic=automatic_row is not None, state="queued", received=0, speed=0)
             self.queue.append((self.transfers[tid], r, source_groups(r), None))
         if not self.service.download_task or self.service.download_task.done():
             self.service.download_task = asyncio.create_task(self.drain())
-        return web.json_response({"accepted": [r["candidate_id"] for r in staged.values()]}, status=202)
+        return [r["candidate_id"] for r in staged.values()]
 
     async def drain(self):
         # Give new tracks their short pass before any long retry.

@@ -3,7 +3,7 @@
   "info": {
     "title": "SlskAgent",
     "version": "2.0.0",
-    "description": "按 Authorize 貼上 Token 本身。歌單任務先 listPlaylists，再 getPlaylist 查缺歌。新歌單先 createPlaylist，搜尋完成後逐曲 appendRecommendations。只有使用者能在推薦頁確認下載。"
+    "description": "按 Authorize 貼上 Token 本身。歌單任務先 listPlaylists，再 getPlaylist 查缺歌。新歌單先 createPlaylist，搜尋完成後逐曲 appendRecommendations。預設手動確認。只有擁有者能開啟自動下載，啟用後首次有效推薦可能立即下載。"
   },
   "servers": [
     {
@@ -407,7 +407,7 @@
     "/searches/{sid}/recommendation": {
       "post": {
         "operationId": "recommendAudio",
-        "description": "舊版單次搜尋推薦。需要補歌或多來源時請使用 appendRecommendations，避免重複建立曲目。每首歌提交一次推薦，不會開始下載。多首歌請用同一 playlist，依使用者指定順序或建議播放順序填 suggested_order。能確認曲名與歌手時，依使用者指定格式填 suggested_filename，預設「曲名 - 歌手」。再次提交會取代這次搜尋的整筆推薦。",
+        "description": "舊版單次搜尋推薦。需要補歌或多來源時請使用 appendRecommendations，避免重複建立曲目。每首歌提交一次推薦。多首歌請用同一 playlist，依使用者指定順序或建議播放順序填 suggested_order。能確認曲名與歌手時，依使用者指定格式填 suggested_filename，預設「曲名 - 歌手」。再次提交會取代這次搜尋的整筆推薦。",
         "responses": {
           "200": {
             "description": "Success",
@@ -946,7 +946,7 @@
     "/tracks/{id}/recommendations": {
       "post": {
         "operationId": "appendRecommendations",
-        "description": "預設追加一或多個來源，可重複呼叫或混合多次搜尋。同版本、符合指定格式時，優先推薦 2–3 位不同分享者，便於使用者核准後切換排隊來源。只有一筆符合就只送一筆。按分享者與路徑去重。無結果則保留曲目，不啟動下載。",
+        "description": "預設追加一或多個來源，可重複呼叫或混合多次搜尋。同版本、符合指定格式時，優先推薦 2–3 位不同分享者，便於使用者核准後切換排隊來源。只有一筆符合就只送一筆。按分享者與路徑去重。無結果則保留曲目。請先設定曲序與檔名，首次提交時送齊合適備選，供自動下載切換來源。",
         "summary": "預設追加一或多個來源，可重複呼叫或混合多次搜尋",
         "responses": {
           "200": {

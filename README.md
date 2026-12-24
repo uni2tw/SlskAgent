@@ -1,6 +1,6 @@
 # SlskAgent
 
-SlskAgent 是給 MuseAI 等 Agent 使用的本機 Soulseek 搜尋服務。你用自然語言描述想找的音檔，Agent 透過 REST API 搜尋、比較版本並提出建議。**最後由你在推薦頁勾選並確認是否下載。**
+SlskAgent 是給 MuseAI 等 Agent 使用的本機 Soulseek 搜尋服務。你用自然語言描述想找的音檔，Agent 透過 REST API 搜尋、比較版本並提出建議。**預設由你逐批確認，也可在推薦頁開啟自動下載。**
 
 [推薦清單](#review) · [Swagger UI](#swagger) · [離線試跑](#demo) · [MuseAI 串接方式](#muse) · [REST API](#api) · [正式使用](#live) · [測試與限制](#tests)
 
@@ -64,6 +64,14 @@ py -3.8 agent.py recommend SID CID "歌手、曲名與指定的 Live 版本相�
 6. 「下載紀錄」每 3 秒更新排隊狀態、傳輸進度及失敗原因。依序處理，單筆失敗會繼續下一筆。可回推薦結果重試仍在清單內的失敗項目。關閉網頁不影響已確認的工作。重啟服務會清空下載佇列與下載紀錄，保留推薦，不會自動續傳。
 7. 「移除此曲」及「清除所選」會移除整首曲目與所有來源。選定歌單可刪除整份歌單，在全部歌單下「清除所有歌單」會移除所有歌單與曲目，操作前皆需確認。清除不會取消已核准的下載，也不會刪除音檔或下載紀錄。若確認期間清單已改變，請重新核對。
 
+### 收到新推薦後自動下載
+
+預設關閉。用擁有者身分在推薦頁勾選「收到新推薦後自動下載」後，所有歌單與單次搜尋都適用，不受目前篩選條件影響。任何持有 Agent 金鑰的人提交推薦都可能觸發下載，只在信任提交者且有權下載時開啟。Agent 無法更改開關。
+
+- 開啟時不掃描舊推薦。原本沒有來源的曲目第一次收到有效推薦就加入佇列，空結果不觸發。請讓 MuseAI 先設定曲號與檔名，再一次送出首選及備選。
+- 依收到的順序處理，沿用建議曲號與檔名，不重新連號。用「速度優先」嘗試同批來源。後續追加或替換不改動已排隊的工作。同一曲目在本次服務執行期間只自動排入一次，取消或失敗後請手動重試。
+- 關閉網頁或登出後仍有效，重新啟動服務後恢復關閉。取消勾選只影響之後的推薦，已排隊的工作請到「下載紀錄」中斷。示範模式只模擬進度。
+
 ### 遇到排隊時怎麼處理
 
 下載確認視窗預設「速度優先」。三種策略都會先試你選定的來源。只會使用這次核准的清單，未勾選備選時只會嘗試所選來源。建議請 MuseAI 找同版本、不同分享者的 2–3 筆候選。
@@ -110,7 +118,7 @@ py -3.8 agent.py recommend SID CID "歌手、曲名與指定的 Live 版本相�
 2. 按 **Authorize**，在 **bearerAuth** 的 Value 貼上 `agent.token` 檔案中的值。**只貼 Token 本身**，Swagger UI 會自動加上 `Bearer `。按 **Authorize** 再按 **Close**。
 3. 展開 **POST /searches**，按 **Try it out**。保留預填的示範 JSON，按 **Execute**。從 202 的 Response body 複製 `search_id`，不含引號。
 4. 展開 **GET /searches/{sid}**，按 **Try it out**，將剛才的編號貼入 `sid` 後按 **Execute**。若仍是 `searching`，稍後再按 **Execute**。示範模式完成後可看到四筆候選。
-5. 選用 **POST /searches/{sid}/recommendation**。沿用同一個 `sid`，將範例中的 `REPLACE_WITH_CANDIDATE_ID` 換成該次搜尋的完整候選編號，修改理由並執行。再查一次 GET 即可看到 `recommendation`。此操作不會下載檔案。
+5. 選用 **POST /searches/{sid}/recommendation**。沿用同一個 `sid`，將範例中的 `REPLACE_WITH_CANDIDATE_ID` 換成該次搜尋的完整候選編號，修改理由並執行。再查一次 GET 即可看到 `recommendation`。若已開啟自動下載，測試推薦也可能加入佇列。
 
 `/docs`、其靜態資源與 `/openapi.json` 可匿名讀取。所有業務 API 都需要 Token。文件資源由本機套件提供，無須連到 CDN。重新整理後需重新授權。請勿分享含 Authorization 標頭的畫面或 curl 範例。若文件僅限私人使用，請在 Nginx 一併限制整個服務路徑的存取。
 
@@ -141,7 +149,7 @@ py -3.8 agent.py recommend SID CID "歌手、曲名與指定的 Live 版本相�
 | --- | --- | --- |
 | `searchAudio` | `POST /searches` | 202 和 `search_id` |
 | `getCandidates` | `GET /searches/{sid}` | 狀態、完成後的 `total`、`candidates` 與已提交的最後一筆 `recommendation` |
-| `recommendAudio` | `POST /searches/{sid}/recommendation` | 已記錄的候選編號與理由，不會啟動下載 |
+| `recommendAudio` | `POST /searches/{sid}/recommendation` | 已記錄的候選編號與理由，預設只保存 |
 | `listPlaylists` | `GET /playlists` | 歌單 ID、名稱、總首數與缺歌數 |
 | `createPlaylist` | `POST /playlists` | 建立歌單，回傳曲目 ID |
 | `getPlaylist` | `GET /playlists/{id}` | 歌單內容及各曲來源 |
@@ -240,7 +248,7 @@ $r.candidates | Format-Table candidate_id,filename,text_score,extra_versions
 .\.venv\Scripts\python.exe server.py
 ~~~
 
-正式模式啟動後即可使用推薦頁確認下載。Agent 提交推薦不會自動下載。若在互動式終端執行，也可在伺服器視窗輸入候選編號，核對路徑、分享者、大小和下載權限後輸入 `YES`。檔案寫入 `downloads/`，一次一個，含排隊最多 1,800 秒。完成時核對檔案大小。
+正式模式啟動後即可使用推薦頁確認下載。預設不自動下載。若在互動式終端執行，也可在伺服器視窗輸入候選編號，核對路徑、分享者、大小和下載權限後輸入 `YES`。檔案寫入 `downloads/`，一次一個，含排隊最多 1,800 秒。完成時核對檔案大小。
 
 若顯示「下載完成，大小與搜尋紀錄不同」，代表傳輸完成，傳輸宣告、已接收與本機檔案的位元組數相符，但與搜尋時的數字不同。下載紀錄會列出四個數值。若檔案為空、缺少傳輸大小或傳輸與本機大小不符，仍會標示失敗。大小相符不保證音訊內容正確。已安裝 FLAC 命令列工具時，可使用 `flac -t "檔案路徑.flac"` 檢查音訊串流。
 
@@ -253,7 +261,7 @@ $r.candidates | Format-Table candidate_id,filename,text_score,extra_versions
 .\.venv\Scripts\python.exe -m unittest -v
 ```
 
-已在 Linux、CPython 3.8.20 通過 48 項離線測試。[歌單測試](test_playlists.py) 涵蓋舊資料移轉、跨次補歌、替換、過期與備選確認。[推薦頁測試](test_review.py) 涵蓋權限隔離、批次確認、重啟保存、清除、登入撤銷、拒絕變更或重複項目、失敗重試與離線模擬。[API 測試](test_api.py) 涵蓋驗證、版本排序、空結果、編號歸屬、過期與人工確認。[底層測試](test_slsk.py) 涵蓋搜尋、選檔、下載開關、完成、失敗和逾時。測試模擬 P2P 連線，尚未驗證 Windows 7 搭配 Python 3.8.9、實際 Soulseek 傳輸或 MuseAI 端到端串接。
+已在 Linux、CPython 3.8.20 通過 52 項離線測試。[歌單測試](test_playlists.py) 涵蓋舊資料移轉、跨次補歌、替換、過期、備選確認與自動下載。[推薦頁測試](test_review.py) 涵蓋權限隔離、批次確認、重啟保存、清除、登入撤銷、拒絕變更或重複項目、失敗重試與離線模擬。[API 測試](test_api.py) 涵蓋驗證、版本排序、空結果、編號歸屬、過期與人工確認。[底層測試](test_slsk.py) 涵蓋搜尋、選檔、下載開關、完成、失敗和逾時。測試模擬 P2P 連線，尚未驗證 Windows 7 搭配 Python 3.8.9、實際 Soulseek 傳輸或 MuseAI 端到端串接。
 
 | 情況 | 處理方式 |
 | --- | --- |

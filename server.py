@@ -98,6 +98,8 @@ class Service:
         self.download_task = None
         self.pending = None
         self.console_busy = False
+        self.closing = False
+        self.review = Review(self)
 
     def prune(self):
         now = time.monotonic()
@@ -180,10 +182,13 @@ class Service:
             except ValueError as exc:
                 raise web.HTTPBadRequest(text=str(exc))
         revision = secrets.token_hex(8)
-        self.store.save(job, rec, revision)
+        previous = job["public"].get("recommendation") or {}
+        row = self.store.save(job, rec, revision)
+        if cid and not previous.get("candidate_id"):
+            self.review.on_recommendation(row)
         job["revision"] = revision
         job["public"]["recommendation"] = rec
-        print("\nAgent 建議（僅文字）", cid or "無合適候選", reason, flush=True)
+        print("\nAgent 建議", cid or "無合適候選", reason, flush=True)
         return web.json_response(rec)
 
     def console(self, line):
@@ -226,8 +231,11 @@ class Service:
 
         finally:
             self.console_busy = False
+            if self.review.queue and not self.closing:
+                self.download_task = asyncio.create_task(self.review.drain())
 
     async def close(self, app):
+        self.closing = True
         tasks = [t for t in (self.task, self.download_task) if t]
         for t in tasks:
             t.cancel()
@@ -291,8 +299,8 @@ def make_app(service, token, owner_token=None, db_path=":memory:"):
     if owner_token == token:
         raise ValueError("owner.token must differ from agent.token")
     store = service.store = Store(db_path, owner_token, service.demo)
-    review = Review(service)
-    owner_handlers = (review.listing, review.approve, review.control, review.clear, store.login, store.logout)
+    review = service.review
+    owner_handlers = (review.listing, review.configure, review.approve, review.control, review.clear, store.login, store.logout)
 
     @web.middleware
     async def guard(request, handler):
@@ -326,6 +334,7 @@ def make_app(service, token, owner_token=None, db_path=":memory:"):
     app.add_routes([web.get("/recommendations", review_page),
                     web.get("/recommendations/", review_page),
                     web.get("/review/items", review.listing, allow_head=False),
+                    web.post("/review/auto-download", review.configure),
                     web.post("/review/session", store.login),
                     web.post("/review/logout", store.logout),
                     web.post("/review/clear", review.clear),

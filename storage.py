@@ -40,6 +40,7 @@ class Store:
         with self.db:
             row.update(title=pub.get("title"), artist=pub.get("artist", ""))
             write(self.db, legacy(self.db, row))
+        return row
 
     def playlists(self):
         result = {pid: dict(playlist_id=pid, name=name, total=0, missing=0)
