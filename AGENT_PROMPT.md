@@ -36,6 +36,8 @@
 }
 ```
 
+同一歌單的 `order` 從 1 連續編號，不要分批從 1 重編。以回傳的 `order` 為準，檔名不要加曲號。補來源沿用原 `track_id`，不要重建曲目。
+
 先建立所有曲目，即使沒有來源也會保留。回傳 `playlist_id` 和每首的 `track_id`。對每首歌依下方步驟 1、2 搜尋，等該次搜尋完成再開始下一次。找不到時保留空缺。找到時用以下操作追加來源，毋須另外呼叫舊版 `recommendAudio`。
 
 `POST {BASE_URL}/tracks/{track_id}/recommendations`

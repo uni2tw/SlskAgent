@@ -987,7 +987,7 @@
                     "type": "integer",
                     "minimum": 1,
                     "maximum": 9999,
-                    "description": "歌單內順序，預設接在最後"
+                    "description": "修改歌單曲號，與其他曲目重複時回傳 409。補來源沿用原 track_id。"
                   },
                   "suggested_filename": {
                     "type": "string",
@@ -1205,7 +1205,7 @@
             "type": "integer",
             "minimum": 1,
             "maximum": 9999,
-            "description": "歌單內順序，預設接在最後"
+            "description": "歌單內唯一曲號，未填預設接在最後，重複時由伺服器分配空號。請依回傳的 order，補來源時勿重新編號。"
           },
           "suggested_filename": {
             "type": "string",

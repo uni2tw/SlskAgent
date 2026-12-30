@@ -184,6 +184,8 @@ class Service:
         revision = secrets.token_hex(8)
         previous = job["public"].get("recommendation") or {}
         row = self.store.save(job, rec, revision)
+        if "suggested_order" in row:
+            rec["suggested_order"] = row["suggested_order"]
         fresh = row["sources"] if cid != previous.get("candidate_id") else []
         receipt = self.review.receipt(row, fresh, int(bool(cid)))
         job["revision"] = revision

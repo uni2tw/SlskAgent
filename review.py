@@ -1,12 +1,15 @@
 """Owner-only review endpoints, kept out of the Agent tool schema."""
 import asyncio
+import re
 import secrets
 import sqlite3
 import time
 from collections import deque
 from pathlib import Path
 from aiohttp import web
-from slsk_search_py38 import BASE, SourceWaiting, StopFailed, clean_stem, display, local_name, track_name
+from download_paths import destination
+from playlists import free_order
+from slsk_search_py38 import AUDIO, BASE, SourceWaiting, StopFailed, clean_stem, display, local_name, track_name
 
 
 async def review_page(request):
@@ -226,6 +229,18 @@ class Review:
             raise web.HTTPConflict(text="主控台下載中，請稍後再試")
         return web.json_response({"accepted": self.enqueue(data)}, status=202)
 
+    def used_numbers(self, folder, root):
+        used = {t["track"]: tid for tid, t in self.transfers.items()
+                if t.get("folder") == folder and t.get("track")}
+        if root is not None:
+            path = destination(root, folder)
+            if path.is_dir():
+                for entry in path.iterdir():
+                    match = re.match(r"^([0-9]{1,4})_", entry.name)
+                    if match and entry.name.lower().endswith(AUDIO) and entry.is_file():
+                        used[int(match[1])] = None
+        return used
+
     def enqueue(self, data, automatic_row=None):
         items = data.get("items") if isinstance(data, dict) else None
         if not isinstance(items, list) or not 1 <= len(items) <= 50:
@@ -237,10 +252,10 @@ class Review:
         if start is not None and (type(start) is not int or not 1 <= start <= 999):
             raise web.HTTPBadRequest(text="起始曲號須為 1 至 999 的整數")
         if automatic_row is not None:
-            start = automatic_row.get("suggested_order")
             lookup = {automatic_row["revision"]: automatic_row}
         else:
             lookup = {r["revision"]: r for r in self.service.store.items() if r["candidate_id"]}
+        follow = automatic_row is not None or "start_number" not in data
         staged = {}
         identities = set()
         for v in self.transfers.values():
@@ -273,6 +288,8 @@ class Review:
                 raise web.HTTPConflict(text="曲目已選取、已排隊或已完成")
             r = dict(r, **approved[0])
             number = None if start is None else start + len(staged)
+            if follow:
+                number = self.transfers.get(tid, {}).get("track") or r.get("suggested_order")
             stem = item.get("filename")
             try:
                 if stem is not None and clean_stem(stem) != stem:
@@ -286,9 +303,26 @@ class Review:
         # Do not create the physical folder until the completed audio is published.
         root = getattr(self.service.client, "directory", None)
         root = root if isinstance(root, Path) and not self.service.demo else None
+        occupied = {}
         with self.service.store.db:
             for tid, r in staged.items():
                 r["folder"] = self.service.store.download_folder(r, root)
+                folder, number = r["folder"], r["track"]
+                if folder and number:
+                    if folder not in occupied:
+                        try:
+                            occupied[folder] = self.used_numbers(folder, root)
+                        except (OSError, ValueError) as exc:
+                            raise web.HTTPConflict(text="無法檢查歌單資料夾，請確認路徑與權限") from exc
+                    used = occupied[folder]
+                    if number in used and used[number] != tid:
+                        if not follow:
+                            raise web.HTTPConflict(text=f"曲號 {number:02d} 已使用，請改用其他起始曲號")
+                        reserved = {other.get("suggested_order") for other in self.service.store.items()
+                                    if other["playlist_id"] == r["playlist_id"] and other["track_id"] != tid}
+                        number = free_order(set(used) | reserved)
+                        r.update(track=number, target=local_name(r["file"], number, r["stem"]))
+                    used[number] = tid
                 old = self.transfers.get(tid, {})
                 outcomes = dict(old.get("outcomes", {}))
                 for s in r["approved"]:

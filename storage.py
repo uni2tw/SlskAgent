@@ -7,7 +7,7 @@ import sqlite3
 import time
 
 from aiohttp import web
-from playlists import legacy, migrate, write
+from playlists import free_order, legacy, migrate, write
 from download_paths import playlist_folder
 
 MAX_AGE = 30 * 86400
@@ -103,7 +103,17 @@ class Store:
                    created_at=int(time.time()), **rec, **(job["rows"][cid] if cid else {}))
         with self.db:
             row.update(title=pub.get("title"), artist=pub.get("artist", ""))
-            write(self.db, legacy(self.db, row))
+            legacy(self.db, row)
+            if row["playlist"] != "未分類":
+                orders = {r["track_id"]: r["suggested_order"] for r in self.items()
+                          if r["playlist_id"] == row["playlist_id"] and r.get("suggested_order")}
+                previous = orders.pop(row["track_id"], None)
+                used = set(orders.values())
+                n = row.get("suggested_order", previous)
+                if not n or n in used:
+                    n = free_order(used, 1 if n else max(used, default=0) + 1)
+                row["suggested_order"] = n
+            write(self.db, row)
         return row
 
     def playlists(self):

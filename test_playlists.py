@@ -261,6 +261,64 @@ class PlaylistTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.transfers(), [])
         self.backend.download.assert_awaited_once()
 
+    async def test_duplicate_orders_and_append(self):
+        numbers = [1, 2, 3, 3, 4, 4, 5, 6, 7, 7, 8, 10, 11]
+        data = await self.call("POST", "/playlists", dict(name="清單", tracks=[
+            dict(title=str(i), order=n) for i, n in enumerate(numbers)]), 201)
+        tracks = data["tracks"]
+        self.assertEqual(sorted(t["order"] for t in tracks), list(range(1, 14)))
+        for n in set(numbers):
+            self.assertEqual(tracks[numbers.index(n)]["order"], n)
+        await self.call("PATCH", "/tracks/"+tracks[0]["track_id"], dict(order=2), 409)
+        more = await self.call("POST", "/playlists/"+data["playlist_id"]+"/tracks",
+                               dict(tracks=[dict(title="D", order=1), dict(title="E")]), 201)
+        self.assertEqual([t["order"] for t in more["tracks"]], [14, 15])
+        await self.create()
+        self.assertEqual((await self.track_info())["order"], 1)
+
+    async def test_single_retry_preserves_slot_after_restart(self):
+        await self.create()
+        a = await self.search()
+        self.backend.download.side_effect = IOError("offline")
+        row = await self.call("POST", self.tracks[2]+"/recommendations", dict(recommendations=a[:1]))
+        await self.service.download_task
+        await self.restart()
+        item = dict(candidate_id=a[0]["candidate_id"], revision=row["revision"])
+        await self.call("POST", "/review/downloads", dict(items=[item]), 202)
+        await self.service.download_task
+        self.assertEqual(self.backend.download.await_args.kwargs["track"], 3)
+
+    async def test_disk_collision_keeps_missing_slots(self):
+        await self.create()
+        self.backend.directory = self.path.parent
+        a = await self.search()
+        await self.call("POST", self.sources, dict(recommendations=a[:1]))
+        await self.service.download_task
+        await self.control("clear", await self.transfers())
+        folder = self.path.parent / "週末"
+        folder.mkdir()
+        original = folder / "01_old.FLAC"
+        original.write_bytes(b"old")
+        (folder / "04_unfinished.mp3.tmp").touch()
+        row = (await self.call("GET", self.pl))["tracks"][0]
+        item = dict(candidate_id=a[0]["candidate_id"], revision=row["revision"])
+        await self.call("POST", "/review/downloads", dict(items=[item], start_number=1), 409)
+        await self.call("POST", "/review/downloads", dict(items=[item]), 202)
+        await self.service.download_task
+        self.assertEqual(self.backend.download.await_args.kwargs["track"], 4)
+        self.assertEqual(original.read_bytes(), b"old")
+
+    async def test_legacy_number_reservations(self):
+        for expected in (1, 2, 3):
+            a = await self.search()
+            path = "/searches/"+a[0]["candidate_id"].split("-")[0]+"/recommendation"
+            body = dict(candidate_id=None, reason="missing", playlist="週末")
+            if expected < 3:
+                body.update(suggested_order=1)
+            for _ in range(2):
+                result = await self.call("POST", path, body)
+                self.assertEqual(result["suggested_order"], expected)
+
     async def test_auto_legacy(self):
         a = await self.search()
         path = "/searches/"+a[0]["candidate_id"].split("-")[0]+"/recommendation"

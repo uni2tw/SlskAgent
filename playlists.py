@@ -31,6 +31,15 @@ def rank(n):
     return n
 
 
+def free_order(used, start=1):
+    for n in range(start, 10000):
+        if n not in used:
+            return n
+    if start > 1:
+        return free_order(used)
+    raise web.HTTPConflict(text="歌單曲號已用完")
+
+
 def playlist(db, name, create=False):
     row = db.execute("SELECT pid FROM playlists WHERE name=?", (name,)).fetchone()
     if row:
@@ -147,16 +156,26 @@ class Playlists:
     def insert(self, pid, entries):
         require(isinstance(entries, list) and 1 <= len(entries) <= 200)
         name = self.name(pid)
-        last = max((r.get("suggested_order", 0) for r in self.tracks(pid)), default=0)
-        result = []
+        used = {r["suggested_order"] for r in self.tracks(pid) if r.get("suggested_order")}
+        # Reserve explicit slots before assigning gaps, even for tracks without sources.
+        orders = []
         for data in entries:
             require(isinstance(data, dict) and "title" in data)
+            order = rank(data["order"]) if "order" in data else None
+            orders.append(None if order in used else order)
+            if order:
+                used.add(order)
+        result = []
+        last = max(used, default=0)
+        for data, order in zip(entries, orders):
             tid = uid()
             row = dict(track_id=tid, playlist_id=pid, playlist=name, artist="", sources=[],
                        candidate_id=None, reason="尚未找到合適來源", created_at=int(time.time()))
-            data.setdefault("order", last + 1)
-            modify(row, data)
-            last = max(last, row["suggested_order"])
+            if order is None:
+                order = free_order(used, 1 if "order" in data else last + 1)
+                used.add(order)
+                last = max(last, order)
+            modify(row, dict(data, order=order))
             write(self.db, row)
             result.append(public(row, self.service.review))
         return self.reply(dict(playlist_id=pid, name=name, tracks=result), 201)
@@ -190,6 +209,10 @@ class Playlists:
         data = await request.json()
         row = self.track(request, data)
         modify(row, data)
+        if "order" in data and any(other["track_id"] != row["track_id"]
+                                   and other.get("suggested_order") == data["order"]
+                                   for other in self.tracks(row["playlist_id"])):
+            raise web.HTTPConflict(text="歌單內已有此曲號，請改用其他曲號")
         with self.db:
             write(self.db, row)
         return self.reply(public(row, self.service.review))
