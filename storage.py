@@ -1,4 +1,4 @@
-"""Local SQLite state. Search results and unfinished transfers stay in memory."""
+"""Local SQLite state. Search results stay in memory. Approved transfers survive restarts."""
 import hashlib
 import hmac
 import json
@@ -29,6 +29,9 @@ class Store:
             CREATE TABLE IF NOT EXISTS completed_downloads (
                 track_id TEXT PRIMARY KEY, download_id TEXT UNIQUE NOT NULL, payload TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS download_jobs (
+                seq INTEGER PRIMARY KEY, track_id TEXT UNIQUE NOT NULL, payload TEXT NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS sessions (
                 digest TEXT PRIMARY KEY, expires INTEGER NOT NULL
             );
@@ -57,14 +60,30 @@ class Store:
         return {tid: json.loads(payload) for tid, payload in self.db.execute(
             "SELECT track_id,payload FROM completed_downloads ORDER BY rowid")}
 
+    def jobs(self):
+        return [json.loads(payload) for payload, in self.db.execute(
+            "SELECT payload FROM download_jobs ORDER BY seq")]
+
+    def write_job(self, transfer):
+        # Caller owns the transaction. Keep FIFO order on checkpoints.
+        args = (json.dumps(transfer, ensure_ascii=False), transfer["track_id"])
+        if not self.db.execute("UPDATE download_jobs SET payload=? WHERE track_id=?", args).rowcount:
+            self.db.execute("INSERT INTO download_jobs(payload,track_id) VALUES (?,?)", args)
+
+    def checkpoint(self, transfer):
+        with self.db:
+            self.write_job(transfer)
+
     def save_completed(self, transfer):
         with self.db:
+            self.db.execute("DELETE FROM download_jobs WHERE track_id=?", (transfer["track_id"],))
             self.db.execute("INSERT OR REPLACE INTO completed_downloads VALUES (?,?,?)",
                             (transfer["track_id"], transfer["download_id"],
                              json.dumps(transfer, ensure_ascii=False)))
 
-    def clear_completed(self, download_id):
+    def clear_transfer(self, track_id, download_id):
         with self.db:
+            self.db.execute("DELETE FROM download_jobs WHERE track_id=?", (track_id,))
             self.db.execute("DELETE FROM completed_downloads WHERE download_id=?", (download_id,))
 
     async def close(self, app):

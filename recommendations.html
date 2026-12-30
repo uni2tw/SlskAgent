@@ -501,7 +501,7 @@
         <div id="notice"></div>
         <label><input type="checkbox" id="autoDownload" autocomplete="off" />
           收到新推薦後自動下載</label>
-        <div class="muted">適用所有歌單，僅限有權下載的內容。每首首次收到來源時，套用建議曲號與檔名，依速度優先嘗試同批備選。關閉網頁仍有效，重啟服務後關閉。</div>
+        <div class="muted">適用所有歌單，僅限有權下載的內容。首次推薦套用建議曲號與檔名。新來源可加入備選，來源全數失敗後可自動重試。關閉網頁仍有效，重啟服務後關閉。</div>
         <div id="autoStatus" role="status" class="muted"></div>
         <nav aria-label="下載管理"><button id="inbox"></button><button id="history"></button><button id="completed"></button></nav>
         <div id="warn" role="alert"></div>
@@ -670,6 +670,7 @@
         starting: "連線中",
         active: "傳輸中",
         complete: "已下載",
+        publishing: "歸檔中",
         failed: "下載失敗",
         simulated: "模擬完成",
       };
@@ -773,7 +774,7 @@
           "更新於 " +
           new Date().toLocaleTimeString() +
           " · " +
-          (done ? "完成紀錄會保留至手動清除" : history ? "未完成任務保留至服務重啟" : "推薦會保留至手動清除");
+          (done ? "完成紀錄會保留至手動清除" : history ? "重啟後會恢復已核准的未完成任務" : "推薦會保留至手動清除");
         list.textContent = "";
         if (!rows.length) {
           const empty = node("div", null, "empty");

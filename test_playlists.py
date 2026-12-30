@@ -11,6 +11,176 @@ from server import Service, demo_rows, make_app
 
 
 class PlaylistTests(unittest.IsolatedAsyncioTestCase):
+    async def test_cancel_survives_restart_and_new_recommendation(self):
+        entered = asyncio.Event()
+
+        async def hold(*args, **kwargs):
+            entered.set()
+            await asyncio.Event().wait()
+
+        self.backend.download.side_effect = hold
+        await self.batch(second=False)
+        await asyncio.wait_for(entered.wait(), 1)
+        await self.control("cancel", await self.transfers())
+        await self.restart()
+        await self.call("POST", "/review/auto-download", dict(enabled=True))
+        await self.call("POST", self.sources, dict(recommendations=await self.search()))
+        self.backend.download.assert_not_called()
+        info = await self.track_info()
+        self.assertEqual(info["download_status"], "cancelled")
+        self.assertFalse(info["needs_new_sources"])
+
+    async def test_agent_suppresses_local_errors(self):
+        from slsk_search_py38 import StopFailed
+        self.backend.download.side_effect = StopFailed("private local folder")
+        await self.batch(second=False)
+        await self.service.download_task
+        await self.restart()
+        info = await self.track_info()
+        self.assertFalse(info["needs_new_sources"])
+        self.assertNotIn("private local folder", json.dumps(info))
+        self.assertTrue(info["requires_owner"])
+        self.backend.download.assert_not_called()
+
+    async def restart(self):
+        await self.client.close()
+        await self.start("restored.flac")
+
+    async def track_info(self):
+        return (await self.call("GET", self.pl))["tracks"][0]
+
+    async def test_restore_active_and_queued_approval(self):
+        entered = asyncio.Event()
+
+        async def hold(*args, **kwargs):
+            entered.set()
+            await asyncio.Event().wait()
+
+        self.backend.download.side_effect = hold
+        ids = await self.batch()
+        await asyncio.wait_for(entered.wait(), 1)
+        prior = await self.transfers()
+        await self.restart()
+        await asyncio.wait_for(self.service.download_task, 2)
+        calls = self.backend.download.await_args_list
+        self.assertEqual([c.args[0]["candidate_id"] for c in calls], [ids[0], ids[3]])
+        self.assertEqual([c.kwargs["track"] for c in calls], [4, 5])
+        self.assertEqual([c.kwargs["folder"] for c in calls], ["週末", "週末"])
+        self.assertEqual([t["download_id"] for t in await self.transfers()],
+                         [t["download_id"] for t in prior])
+        self.assertEqual((await self.track_info())["download_status"], "complete")
+        await self.restart()
+        self.backend.download.assert_not_called()
+
+    async def test_restore_skips_exhausted_and_cancelled(self):
+        entered = asyncio.Event()
+
+        async def hold(row, **kwargs):
+            if not entered.is_set():
+                entered.set()
+                raise IOError("unavailable")
+            await asyncio.Event().wait()
+
+        self.backend.download.side_effect = hold
+        ids = await self.batch()
+        await asyncio.wait_for(entered.wait(), 1)
+        await self.control("cancel", (await self.transfers())[1:])
+        await self.restart()
+        await asyncio.wait_for(self.service.download_task, 2)
+        self.backend.download.assert_awaited_once()
+        self.assertEqual(self.backend.download.await_args.args[0]["candidate_id"], ids[1])
+        self.assertEqual((await self.transfers())[1]["state"], "cancelled")
+
+    async def test_agent_feedback_and_repair(self):
+        await self.create()
+        await self.call("POST", "/review/auto-download", dict(enabled=True))
+        a = await self.search()
+        self.backend.download.side_effect = [asyncio.TimeoutError(), IOError("private path")]
+        await self.call("POST", self.sources, dict(recommendations=a[:2]))
+        await self.service.download_task
+        await self.restart()
+        info = await self.track_info()
+        self.assertEqual(info["download_status"], "failed")
+        self.assertTrue(info["needs_new_sources"])
+        self.assertNotIn("private path", json.dumps(info))
+        self.assertNotIn("download_id", info)
+        self.assertEqual([s["download_status"] for s in info["recommendations"]], ["timeout", "failed"])
+        self.backend.download.assert_not_called()
+        await self.call("POST", "/review/auto-download", dict(enabled=True))
+        b = await self.search()
+        await self.call("PUT", self.sources, dict(recommendations=b[:2]))
+        self.backend.download.assert_not_called()
+        await self.call("POST", self.sources, dict(recommendations=b[2:3]))
+        await self.service.download_task
+        await self.call("POST", self.sources, dict(recommendations=b[3:4]))
+        self.backend.download.assert_awaited_once()
+        self.assertEqual(self.backend.download.await_args.args[0]["candidate_id"], b[2]["candidate_id"])
+        info = await self.track_info()
+        self.assertEqual(info["download_status"], "complete")
+        self.assertFalse(info["needs_new_sources"])
+
+    async def test_live_fallback(self):
+        from slsk_search_py38 import Progress
+        await self.create()
+        a = await self.search()
+        await self.call("POST", "/review/auto-download", dict(enabled=True))
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def hold(row, **kwargs):
+            if not entered.is_set():
+                kwargs["on_progress"](Progress("DOWNLOADING", 1, 10, 1))
+                entered.set()
+                await release.wait()
+                raise IOError("failed")
+            return "ok.flac"
+
+        self.backend.download.side_effect = hold
+        await self.call("POST", self.sources, dict(recommendations=a[:1]))
+        await asyncio.wait_for(entered.wait(), 1)
+        info = await self.track_info()
+        self.assertEqual((info["download_status"], info["received_bytes"]), ("active", 1))
+        self.assertIsInstance(info["idle_seconds"], int)
+        self.assertFalse(info["needs_new_sources"])
+        await self.call("POST", self.sources, dict(recommendations=a[1:2]))
+        self.assertEqual(self.backend.download.await_count, 1)
+        release.set()
+        await self.service.download_task
+        self.assertEqual(self.backend.download.await_count, 2)
+        self.assertEqual((await self.track_info())["download_status"], "complete")
+
+    async def test_disabled_repair_is_manual(self):
+        await self.create()
+        a = await self.search()
+        await self.call("POST", "/review/auto-download", dict(enabled=True))
+        self.backend.download.side_effect = IOError("failed")
+        await self.call("POST", self.sources, dict(recommendations=a[:1]))
+        await self.service.download_task
+        await self.call("POST", "/review/auto-download", dict(enabled=False))
+        await self.call("POST", self.sources, dict(recommendations=a[1:2]))
+        self.backend.download.assert_awaited_once()
+        info = await self.track_info()
+        self.assertFalse(info["needs_new_sources"])
+        self.assertEqual(info["recommendations"][1]["download_status"], "not_tried")
+
+    async def test_uncertain_publish_requires_owner(self):
+        from slsk_search_py38 import Progress
+        entered = asyncio.Event()
+
+        async def publish(row, **kwargs):
+            kwargs["on_progress"](Progress("PUBLISHING", 3, 3, 0))
+            entered.set()
+            await asyncio.Event().wait()
+
+        self.backend.download.side_effect = publish
+        await self.batch(second=False)
+        await asyncio.wait_for(entered.wait(), 1)
+        await self.restart()
+        self.backend.download.assert_not_called()
+        info = await self.track_info()
+        self.assertEqual(info["download_status"], "failed")
+        self.assertFalse(info["needs_new_sources"])
+        self.assertIn("歸檔", (await self.transfers())[0]["error"])
+
     async def test_auto_owner_only_and_reset(self):
         route = "/review/auto-download"
         self.assertFalse((await self.call("GET", "/review/items"))["auto_download"])
@@ -239,8 +409,10 @@ class PlaylistTests(unittest.IsolatedAsyncioTestCase):
         self.path = Path(tmp.name)/"state.sqlite3"
         await self.start()
 
-    async def start(self):
+    async def start(self, saved=None):
         self.backend = AsyncMock()
+        if saved:
+            self.backend.download.return_value = saved
         self.backend.search.return_value = demo_rows()
         self.service = Service(self.backend, False)
         self.client = TestClient(TestServer(make_app(self.service, "agent", "owner", self.path)))

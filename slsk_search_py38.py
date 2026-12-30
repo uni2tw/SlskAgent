@@ -292,6 +292,8 @@ class SlskSearcher:
                                 raise IOError("下載暫存路徑不符，請檢查傳輸紀錄")
                             warning = verify_size(path, item["size"], t.filesize, t.bytes_transfered)
                             try:
+                                if on_progress:
+                                    on_progress(Progress("PUBLISHING", t.bytes_transfered, t.filesize, 0))
                                 path = rule.publish(destination(self.directory, folder, create=True))
                             except (OSError, ValueError) as exc:
                                 # A successfully verified partial is retained for recovery;

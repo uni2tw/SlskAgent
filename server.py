@@ -184,8 +184,8 @@ class Service:
         revision = secrets.token_hex(8)
         previous = job["public"].get("recommendation") or {}
         row = self.store.save(job, rec, revision)
-        if cid and not previous.get("candidate_id"):
-            self.review.on_recommendation(row)
+        if cid and cid != previous.get("candidate_id"):
+            self.review.on_recommendation(row, row["sources"], not previous.get("candidate_id"))
         job["revision"] = revision
         job["public"]["recommendation"] = rec
         print("\nAgent 建議", cid or "無合適候選", reason, flush=True)
@@ -345,6 +345,7 @@ def make_app(service, token, owner_token=None, db_path=":memory:"):
                     web.get("/searches/{sid}", service.results),
                     web.post("/searches/{sid}/recommendation", service.recommend)])
     app.add_routes(Playlists(service).routes())
+    app.on_startup.append(review.restore)
     app.on_cleanup.append(service.close)
     app.on_cleanup.append(store.close)
     return app

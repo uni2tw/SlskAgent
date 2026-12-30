@@ -71,11 +71,11 @@ def migrate(db):
             db.execute("PRAGMA user_version=2")
 
 
-def public(row):
-    return dict(track_id=row["track_id"], playlist_id=row["playlist_id"], title=row["title"],
+def public(row, review):
+    return dict(**review.feedback(row), track_id=row["track_id"], playlist_id=row["playlist_id"], title=row["title"],
                 artist=row["artist"], order=row.get("suggested_order"),
                 suggested_filename=row.get("suggested_filename"), revision=row["revision"],
-                status="ready" if row["sources"] else "missing", recommendations=row["sources"])
+                status="ready" if row["sources"] else "missing", recommendations=review.source_feedback(row))
 
 
 def modify(row, changes):
@@ -142,7 +142,7 @@ class Playlists:
     async def detail(self, request):
         pid = request.match_info["id"]
         return self.reply(dict(playlist_id=pid, name=self.name(pid),
-                               tracks=[public(r) for r in self.tracks(pid)]))
+                               tracks=[public(r, self.service.review) for r in self.tracks(pid)]))
 
     def insert(self, pid, entries):
         require(isinstance(entries, list) and 1 <= len(entries) <= 200)
@@ -158,7 +158,7 @@ class Playlists:
             modify(row, data)
             last = max(last, row["suggested_order"])
             write(self.db, row)
-            result.append(public(row))
+            result.append(public(row, self.service.review))
         return self.reply(dict(playlist_id=pid, name=name, tracks=result), 201)
 
     async def create(self, request):
@@ -192,7 +192,7 @@ class Playlists:
         modify(row, data)
         with self.db:
             write(self.db, row)
-        return self.reply(public(row))
+        return self.reply(public(row, self.service.review))
 
     async def sources(self, request):
         data = await request.json()
@@ -222,7 +222,8 @@ class Playlists:
         require(len(sources) <= 20, "每首最多 20 個來源")
         sources.sort(key=lambda s: s["priority"])
         if sources != row["sources"]:
-            first = not row["sources"] and bool(sources)
+            old_keys = {(s["user"], s["file"]) for s in row["sources"]}
+            fresh = [s for s in sources if (s["user"], s["file"]) not in old_keys]
             for old in row["sources"]:
                 for k in old:
                     row.pop(k, None)
@@ -231,6 +232,6 @@ class Playlists:
                 row.update(sources[0])
             with self.db:
                 write(self.db, row)
-            if first:
-                self.service.review.on_recommendation(row)
-        return self.reply(public(row))
+            if fresh:
+                self.service.review.on_recommendation(row, fresh, not old_keys)
+        return self.reply(public(row, self.service.review))
