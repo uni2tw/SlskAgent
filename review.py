@@ -37,6 +37,10 @@ def source_key(source):
     return source["user"] + "\0" + source["file"]
 
 
+class NewSourceAvailable(Exception):
+    """Interrupt only a zero-byte second pass, leaving it eligible for retry."""
+
+
 class Review:
     def __init__(self, service):
         self.service = service
@@ -46,24 +50,16 @@ class Review:
         self.running = None
         self.current = None
 
-        self.auto_download = False
-        self.started_tracks = set()
-
-    async def configure(self, request):
-        data = await request.json()
-        if not isinstance(data, dict) or set(data) != {"enabled"} or type(data["enabled"]) is not bool:
-            raise web.HTTPBadRequest(text="enabled 須為布林值")
-        self.auto_download = data["enabled"]
-        return web.json_response({"auto_download": self.auto_download})
+        self.cleared = set()
 
     async def restore(self, app):
         store = self.service.store
+        self.cleared = store.cleared_tracks()
         for job in store.jobs():
             tid = job["track_id"]
             if tid in self.transfers:
                 continue
             self.transfers[tid] = job
-            self.started_tracks.add(tid)
             if job["state"] == "publishing":
                 # The process may have exited between the rename and SQLite commit.
                 job.update(state="failed", blocked=True, error="歸檔時中斷，請先檢查檔案再手動重試")
@@ -73,7 +69,23 @@ class Review:
                 job.update(state="queued", received=0, speed=0, detail="重啟後重新下載")
                 self.queue.append(job)
             store.checkpoint(job)
-        if self.queue:
+        # Old releases saved recommendations without necessarily scheduling them.
+        for row in reversed(list(store.items())):
+            if not row["sources"]:
+                continue
+            job = self.transfers.get(row["track_id"])
+            sources = row["sources"]
+            if job and job["state"] not in FINISHED:
+                # Respect the original manual selection. Only add later recommendations.
+                known = {source_key(s) for s in job["sources"]}
+                sources = [s for s in sources if source_key(s) not in known]
+            if sources:
+                self.on_recommendation(row, sources)
+        self.start_worker()
+
+    def start_worker(self):
+        task = self.service.download_task
+        if (self.queue or self.deferred) and (not task or task.done()) and not self.service.closing:
             self.service.download_task = asyncio.create_task(self.drain())
 
     def feedback(self, row):
@@ -102,16 +114,24 @@ class Review:
             result.append(dict(s, download_status=status))
         return result
 
-    def on_recommendation(self, row, fresh, first):
-        if not self.auto_download:
-            return
+    def receipt(self, row, fresh, submitted):
+        action = self.on_recommendation(row, fresh) if fresh else (
+            "duplicate" if submitted else "no_source")
+        return dict(added_sources=len(fresh), duplicate_sources=submitted-len(fresh),
+                    download_action=action)
+
+    def on_recommendation(self, row, fresh):
         tid = row["track_id"]
         old = self.transfers.get(tid)
-        if not old and (not first or tid in self.started_tracks):
-            return
-        if old and (old["state"] in ("complete", "simulated", "cancelled", "cancelling")
-                    or old.get("blocked")):
-            return
+        if not old and tid in self.cleared:
+            return "cleared"
+        if old:
+            if old.get("blocked"):
+                return "requires_owner"
+            if old["state"] in ("complete", "simulated"):
+                return "completed"
+            if old["state"] in ("cancelled", "cancelling"):
+                return "cancelled"
         used = {source_key(s) for job in self.transfers.values()
                 if job["state"] not in FINISHED for s in job["approved"]}
         used.update(source_key(job) for job in self.transfers.values()
@@ -120,22 +140,26 @@ class Review:
             used.update(old.get("outcomes", {}))
         fresh = [s for s in fresh if source_key(s) not in used]
         if not fresh:
-            return
+            return "already_used"
         if old and old["state"] != "failed":
-            # The worker reads this list again between attempts, never interrupt a transfer.
+            # Replace, rather than mutate, the list seen by the active attempt.
             extra = fresh[:20-len(old["approved"])]
             if extra:
                 extended = old["approved"] + extra
                 self.service.store.checkpoint(dict(old, approved=extended))
                 old["approved"] = extended
-            return
+                self.start_worker()
+                return "fallback_added"
+            return "limit_reached"
         item = dict(candidate_id=fresh[0]["candidate_id"], revision=row["revision"],
                     filename=row.get("suggested_filename"),
                     fallback_ids=[s["candidate_id"] for s in fresh[1:]])
         try:
             self.enqueue({"items": [item]}, automatic_row=row)
+            return "requeued" if old else "queued"
         except (web.HTTPConflict, web.HTTPBadRequest) as exc:
             print("略過自動下載", tid, exc.text, flush=True)
+            return "requires_owner"
 
     async def control(self, request):
         data = await request.json()
@@ -154,6 +178,7 @@ class Review:
                 if transfer["state"] not in FINISHED:
                     continue
                 self.service.store.clear_transfer(tid, transfer["download_id"])
+                self.cleared.add(tid)
                 del self.transfers[tid]
             elif transfer["state"] in FINISHED or transfer["state"] == "cancelling":
                 continue
@@ -171,6 +196,7 @@ class Review:
 
     async def clear(self, request):
         ids = self.service.store.remove(await request.json())
+        self.cleared.difference_update(ids)
         for sid in ids:
             job = self.service.jobs.get(sid)
             if job:
@@ -187,7 +213,7 @@ class Review:
             for source in row["sources"]:
                 source["track_name"] = track_name(source["file"])
             row["track_name"] = row["sources"][0]["track_name"] if row["sources"] else None
-        return web.json_response(dict(enabled=True, auto_download=self.auto_download, demo=self.service.demo,
+        return web.json_response(dict(enabled=True, demo=self.service.demo,
                                       playlists=self.service.store.playlists(),
                                       snapshot=self.service.store.snapshot(),
                                       items=rows,
@@ -271,11 +297,9 @@ class Review:
                          speed=0, outcomes=outcomes, places={})
                 self.service.store.write_job(r)
         for tid, r in staged.items():
-            self.started_tracks.add(tid)
             self.transfers[tid] = r
             self.queue.append(r)
-        if not self.service.download_task or self.service.download_task.done():
-            self.service.download_task = asyncio.create_task(self.drain())
+        self.start_worker()
         return [r["candidate_id"] for r in staged.values()]
 
     @staticmethod
@@ -337,6 +361,9 @@ class Review:
                 transfer.update(state="failed", blocked=True, error=str(exc), speed=0)
                 store.checkpoint(transfer)
                 return
+            except NewSourceAvailable:
+                status = "waiting"
+                reason = "尚未收到資料，優先嘗試新來源"
             except SourceWaiting as exc:
                 transfer["places"][key] = exc.place
                 status = "waiting" if quick else "timeout"
@@ -374,6 +401,12 @@ class Review:
                 except sqlite3.Error as exc:
                     raise StopFailed("無法保存歸檔狀態，請檢查資料庫") from exc
                 return
+            if (not quick and row["strategy"] == "speed" and not p.received
+                    and not transfer["received"] and p.state != "COMPLETE"
+                    and len(transfer["approved"]) > len(row["approved"])):
+                # Raise from the transfer callback so aioslsk cleanup finishes
+                # before the worker starts another source.
+                raise NewSourceAvailable()
             if p.received != transfer["received"]:
                 transfer["progress_at"] = time.time()
             transfer.update(state="active", detail=p.state, received=p.received, speed=p.speed,

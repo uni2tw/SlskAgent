@@ -4,7 +4,7 @@ import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 from aiohttp.test_utils import TestClient, TestServer
 from server import Service, demo_rows, make_app
@@ -23,7 +23,6 @@ class PlaylistTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.wait_for(entered.wait(), 1)
         await self.control("cancel", await self.transfers())
         await self.restart()
-        await self.call("POST", "/review/auto-download", dict(enabled=True))
         await self.call("POST", self.sources, dict(recommendations=await self.search()))
         self.backend.download.assert_not_called()
         info = await self.track_info()
@@ -93,7 +92,6 @@ class PlaylistTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_agent_feedback_and_repair(self):
         await self.create()
-        await self.call("POST", "/review/auto-download", dict(enabled=True))
         a = await self.search()
         self.backend.download.side_effect = [asyncio.TimeoutError(), IOError("private path")]
         await self.call("POST", self.sources, dict(recommendations=a[:2]))
@@ -106,11 +104,11 @@ class PlaylistTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("download_id", info)
         self.assertEqual([s["download_status"] for s in info["recommendations"]], ["timeout", "failed"])
         self.backend.download.assert_not_called()
-        await self.call("POST", "/review/auto-download", dict(enabled=True))
         b = await self.search()
         await self.call("PUT", self.sources, dict(recommendations=b[:2]))
         self.backend.download.assert_not_called()
-        await self.call("POST", self.sources, dict(recommendations=b[2:3]))
+        repaired = await self.call("POST", self.sources, dict(recommendations=b[2:3]))
+        self.assertEqual(repaired["download_action"], "requeued")
         await self.service.download_task
         await self.call("POST", self.sources, dict(recommendations=b[3:4]))
         self.backend.download.assert_awaited_once()
@@ -123,7 +121,6 @@ class PlaylistTests(unittest.IsolatedAsyncioTestCase):
         from slsk_search_py38 import Progress
         await self.create()
         a = await self.search()
-        await self.call("POST", "/review/auto-download", dict(enabled=True))
         entered, release = asyncio.Event(), asyncio.Event()
 
         async def hold(row, **kwargs):
@@ -148,19 +145,49 @@ class PlaylistTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.backend.download.await_count, 2)
         self.assertEqual((await self.track_info())["download_status"], "complete")
 
-    async def test_disabled_repair_is_manual(self):
+    async def test_restart_repairs_sources_saved_while_disabled(self):
         await self.create()
         a = await self.search()
-        await self.call("POST", "/review/auto-download", dict(enabled=True))
         self.backend.download.side_effect = IOError("failed")
         await self.call("POST", self.sources, dict(recommendations=a[:1]))
         await self.service.download_task
-        await self.call("POST", "/review/auto-download", dict(enabled=False))
-        await self.call("POST", self.sources, dict(recommendations=a[1:2]))
-        self.backend.download.assert_awaited_once()
-        info = await self.track_info()
-        self.assertFalse(info["needs_new_sources"])
-        self.assertEqual(info["recommendations"][1]["download_status"], "not_tried")
+        # Simulate the previous release storing sources while its switch was off.
+        with patch.object(self.service.review, "on_recommendation", return_value=None):
+            await self.call("POST", self.sources, dict(recommendations=a[1:2]))
+            await self.call("POST", self.tracks[1]+"/recommendations", dict(recommendations=a[2:3]))
+        await self.restart()
+        await self.service.download_task
+        calls = self.backend.download.await_args_list
+        self.assertEqual([c.args[0]["candidate_id"] for c in calls], [x["candidate_id"] for x in a[1:3]])
+        await self.restart()
+        self.backend.download.assert_not_called()
+
+    async def test_second_pass_yields_to_new_source(self):
+        from slsk_search_py38 import Progress, SourceWaiting
+        entered, release = asyncio.Event(), asyncio.Event()
+        await self.create()
+        a = await self.search()
+
+        async def waiting(row, **kw):
+            if row["candidate_id"] != a[0]["candidate_id"]:
+                return "fresh.flac"
+            if kw["start_timeout"]:
+                raise SourceWaiting(8)
+            entered.set()
+            await release.wait()
+            kw["on_progress"](Progress("QUEUED", 0, 100, 0))
+            return "unexpected.flac"
+
+        self.backend.download.side_effect = waiting
+        result = await self.call("POST", self.sources, dict(recommendations=a[:1]))
+        self.assertEqual(result["download_action"], "queued")
+        await asyncio.wait_for(entered.wait(), 1)
+        result = await self.call("POST", self.sources, dict(recommendations=a[:2]))
+        self.assertEqual((result["added_sources"], result["duplicate_sources"]), (1, 1))
+        self.assertEqual(result["download_action"], "fallback_added")
+        release.set()
+        await asyncio.wait_for(self.service.download_task, 2)
+        self.assertEqual((await self.transfers())[0]["saved"], "週末/fresh.flac")
 
     async def test_uncertain_publish_requires_owner(self):
         from slsk_search_py38 import Progress
@@ -181,25 +208,26 @@ class PlaylistTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(info["needs_new_sources"])
         self.assertIn("歸檔", (await self.transfers())[0]["error"])
 
-    async def test_auto_owner_only_and_reset(self):
-        route = "/review/auto-download"
-        self.assertFalse((await self.call("GET", "/review/items"))["auto_download"])
-        await self.call("POST", route, dict(enabled=True), 401, "agent")
-        for bad in (1, "false", None):
-            await self.call("POST", route, dict(enabled=bad), 400)
-        await self.call("POST", route, dict(enabled=True))
-        self.assertTrue((await self.call("GET", "/review/items"))["auto_download"])
-        await self.client.close()
-        await self.start()
-        self.assertFalse((await self.call("GET", "/review/items"))["auto_download"])
-
-    async def test_auto_only_new_sources(self):
+    async def test_clear_does_not_recreate_completed_job(self):
         await self.create()
         a = await self.search()
         await self.call("POST", self.sources, dict(recommendations=a[:1]))
-        await self.call("POST", "/review/auto-download", dict(enabled=True))
-        await self.call("POST", self.sources, dict(recommendations=a[1:2]))
+        await self.service.download_task
+        await self.control("clear", await self.transfers())
+        await self.restart()
         self.assertEqual(await self.transfers(), [])
+        b = await self.search()
+        result = await self.call("POST", self.sources, dict(recommendations=b[1:2]))
+        self.assertEqual(result["download_action"], "cleared")
+        self.backend.download.assert_not_called()
+        item = dict(revision=result["revision"], candidate_id=a[0]["candidate_id"])
+        await self.call("POST", "/review/downloads", dict(items=[item]), 202)
+        await self.service.download_task
+        self.backend.download.assert_awaited_once()
+
+    async def test_auto_uses_metadata(self):
+        await self.create()
+        a = await self.search()
         path = self.tracks[1]+"/recommendations"
         await self.call("PATCH", self.tracks[1], dict(order=1200, suggested_filename="Sample"))
         self.backend.download.side_effect = [IOError("offline"), "ok.flac"]
@@ -211,14 +239,10 @@ class PlaylistTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.backend.download.await_count, 2)
         self.assertEqual([c.kwargs["folder"] for c in self.backend.download.await_args_list], ["週末"] * 2)
         self.assertEqual(row["saved"], "週末/ok.flac")
-        await self.call("POST", "/review/auto-download", dict(enabled=False))
-        await self.call("POST", self.tracks[2]+"/recommendations", dict(recommendations=a[:1]))
-        self.assertEqual(len(await self.transfers()), 1)
 
     async def test_auto_cancel_no_restart(self):
         await self.create()
         a = await self.search()
-        await self.call("POST", "/review/auto-download", dict(enabled=True))
         entered = asyncio.Event()
 
         async def wait(*args, **kwargs):
@@ -240,7 +264,6 @@ class PlaylistTests(unittest.IsolatedAsyncioTestCase):
     async def test_auto_legacy(self):
         a = await self.search()
         path = "/searches/"+a[0]["candidate_id"].split("-")[0]+"/recommendation"
-        await self.call("POST", "/review/auto-download", dict(enabled=True))
         await self.call("POST", path, dict(candidate_id=None, reason="missing"))
         self.assertEqual(await self.transfers(), [])
         self.backend.download.return_value = "ok.flac"
@@ -264,7 +287,8 @@ class PlaylistTests(unittest.IsolatedAsyncioTestCase):
             groups.append([flacs[2]])
         items = []
         for path, group in zip(self.tracks, groups):
-            row = await self.call("POST", path+"/recommendations", dict(recommendations=group))
+            with patch.object(self.service.review, "on_recommendation", return_value="cleared"):
+                row = await self.call("POST", path+"/recommendations", dict(recommendations=group))
             items.append(dict(revision=row["revision"], candidate_id=group[0]["candidate_id"],
                               fallback_ids=[c["candidate_id"] for c in group[1:]]))
         self.body = dict(items=items, strategy=strategy, start_number=4)
@@ -295,8 +319,7 @@ class PlaylistTests(unittest.IsolatedAsyncioTestCase):
         new = await self.search()
         row = await self.call("POST", self.tracks[1]+"/recommendations",
                               dict(recommendations=[new[1]]))
-        item = dict(revision=row["revision"], candidate_id=new[1]["candidate_id"])
-        await self.call("POST", "/review/downloads", dict(items=[item]), 202)
+        self.assertEqual(row["download_action"], "queued")
         await self.service.download_task
         rows = await self.transfers()
         self.assertEqual(rows[1]["saved"], "週末/02_B.flac")
@@ -411,8 +434,7 @@ class PlaylistTests(unittest.IsolatedAsyncioTestCase):
 
     async def start(self, saved=None):
         self.backend = AsyncMock()
-        if saved:
-            self.backend.download.return_value = saved
+        self.backend.download.return_value = saved or "ok.flac"
         self.backend.search.return_value = demo_rows()
         self.service = Service(self.backend, False)
         self.client = TestClient(TestServer(make_app(self.service, "agent", "owner", self.path)))
@@ -458,7 +480,8 @@ class PlaylistTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(before[0], after[0])
         self.assertEqual(after[1]["title"], "日文原名")
         self.assertEqual((await self.call("GET", "/playlists"))[0]["missing"], 0)
-        self.backend.download.assert_not_called()
+        await self.service.download_task
+        self.assertEqual(self.backend.download.await_count, 2)
 
     async def test_append_replace_and_expiry(self):
         await self.create()
@@ -466,7 +489,10 @@ class PlaylistTests(unittest.IsolatedAsyncioTestCase):
         payload = dict(recommendations=[a[2], b[0], b[2]])
         first = await self.call("POST", self.sources, payload)
         self.assertEqual([x["priority"] for x in first["recommendations"]], [1, 3])
-        self.assertEqual(first, await self.call("POST", self.sources, payload))
+        again = await self.call("POST", self.sources, payload)
+        self.assertEqual(first["revision"], again["revision"])
+        self.assertEqual(again["download_action"], "duplicate")
+        self.assertEqual((again["added_sources"], again["duplicate_sources"]), (0, 3))
         self.service.jobs.clear()
         await self.call("POST", self.sources, dict(recommendations=[a[3]]), 404)
         await self.call("PUT", self.sources, dict(recommendations=[a[2]], revision="stale"), 409)
@@ -497,7 +523,8 @@ class PlaylistTests(unittest.IsolatedAsyncioTestCase):
     async def test_approval(self):
         await self.create()
         a = await self.search()
-        track = await self.call("POST", self.sources, dict(recommendations=a[:2]))
+        with patch.object(self.service.review, "on_recommendation", return_value="cleared"):
+            track = await self.call("POST", self.sources, dict(recommendations=a[:2]))
         item = dict(revision=track["revision"], candidate_id=a[0]["candidate_id"])
         await self.call("POST", "/review/downloads", dict(items=[dict(item, fallback_ids=[
             a[2]["candidate_id"]])]), 409)
@@ -527,11 +554,11 @@ class PlaylistTests(unittest.IsolatedAsyncioTestCase):
         db.commit()
         db.close()
         await self.start()
+        await self.service.download_task
+        self.backend.download.assert_awaited_once()
         lists = await self.call("GET", "/playlists")
         self.assertEqual({x["name"] for x in lists}, {"未分類", "舊歌單"})
         await self.client.close()
         await self.start()
         self.assertEqual(await self.call("GET", "/playlists"), lists)
-        await self.call("POST", "/review/downloads", dict(items=[dict(revision="1", candidate_id="1-1")]), 202)
-        await self.service.download_task
-        self.backend.download.assert_awaited_once()
+        self.backend.download.assert_not_called()

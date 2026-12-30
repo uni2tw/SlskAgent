@@ -184,12 +184,12 @@ class Service:
         revision = secrets.token_hex(8)
         previous = job["public"].get("recommendation") or {}
         row = self.store.save(job, rec, revision)
-        if cid and cid != previous.get("candidate_id"):
-            self.review.on_recommendation(row, row["sources"], not previous.get("candidate_id"))
+        fresh = row["sources"] if cid != previous.get("candidate_id") else []
+        receipt = self.review.receipt(row, fresh, int(bool(cid)))
         job["revision"] = revision
         job["public"]["recommendation"] = rec
         print("\nAgent 建議", cid or "無合適候選", reason, flush=True)
-        return web.json_response(rec)
+        return web.json_response(dict(rec, **receipt, **self.review.feedback(row)))
 
     def console(self, line):
         value = line.strip()
@@ -301,7 +301,7 @@ def make_app(service, token, owner_token=None, db_path=":memory:"):
     store = service.store = Store(db_path, owner_token, service.demo)
     review = service.review
     review.transfers.update(store.completed())
-    owner_handlers = (review.listing, review.configure, review.approve, review.control, review.clear, store.login, store.logout)
+    owner_handlers = (review.listing, review.approve, review.control, review.clear, store.login, store.logout)
 
     @web.middleware
     async def guard(request, handler):
@@ -335,7 +335,6 @@ def make_app(service, token, owner_token=None, db_path=":memory:"):
     app.add_routes([web.get("/recommendations", review_page),
                     web.get("/recommendations/", review_page),
                     web.get("/review/items", review.listing, allow_head=False),
-                    web.post("/review/auto-download", review.configure),
                     web.post("/review/session", store.login),
                     web.post("/review/logout", store.logout),
                     web.post("/review/clear", review.clear),

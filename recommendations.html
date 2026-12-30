@@ -499,10 +499,7 @@
           </div>
         </div>
         <div id="notice"></div>
-        <label><input type="checkbox" id="autoDownload" autocomplete="off" />
-          收到新推薦後自動下載</label>
-        <div class="muted">適用所有歌單，僅限有權下載的內容。首次推薦套用建議曲號與檔名。新來源可加入備選，來源全數失敗後可自動重試。關閉網頁仍有效，重啟服務後關閉。</div>
-        <div id="autoStatus" role="status" class="muted"></div>
+        <div class="muted">收到推薦後自動下載。新來源會加入備選或重試失敗的曲目。可在「下載任務」取消。</div>
         <nav aria-label="下載管理"><button id="inbox"></button><button id="history"></button><button id="completed"></button></nav>
         <div id="warn" role="alert"></div>
         <div id="historyActions" hidden>
@@ -600,8 +597,6 @@
         pid = "";
         $("playlist").textContent = "";
         $("missing").checked = false;
-        $("autoDownload").disabled = false;
-        $("autoStatus").textContent = "";
         epoch++;
         token = "";
         data = null;
@@ -701,8 +696,6 @@
           done = tab === "completed",
           transfers = tabTransfers(),
           list = $("list");
-        if (!$("autoDownload").disabled)
-          $("autoDownload").checked = data.auto_download;
         $("filters").hidden = history;
         $("historyActions").hidden = !history || !transfers.length;
         $("stopAll").hidden = done;
@@ -785,7 +778,7 @@
               done
                 ? "下載成功的歌曲會自動移到這裡。"
                 : history
-                ? "確認下載後，進度會顯示在這裡。"
+                ? "收到有效推薦後，進度會顯示在這裡。"
                 : $("missing").checked
                   ? "目前沒有缺少來源的曲目。"
                   : "請先建立曲目或提交推薦。",
@@ -822,7 +815,7 @@
             node("div", done && t.saved ? t.saved.split("/").pop() : id ? r.file.split(/[\\/]/).pop() : r.query, "title"),
             node(
               "span",
-              t ? states[t.state] : id ? "待確認" : "無合適候選",
+              t ? states[t.state] : id ? "可手動下載" : "無合適候選",
               "tag",
             ),
           );
@@ -968,30 +961,6 @@
         }
         update();
       }
-      $("autoDownload").onchange = async function () {
-        const stamp = ++epoch;
-        this.disabled = true;
-        busy = true;
-        $("autoStatus").textContent = "儲存中…";
-        try {
-          const result = await api("auto-download", { enabled: this.checked });
-          if (epoch !== stamp) return;
-          data.auto_download = result.auto_download;
-          $("autoStatus").textContent = result.auto_download
-            ? "已開啟，不會補下載舊推薦。"
-            : "已關閉。已排隊的工作可在下載紀錄中取消。";
-        } catch (e) {
-          if (epoch !== stamp) return;
-          if (e.unauthorized) return logout();
-          $("autoStatus").textContent = "無法確認設定，請重新載入。" + e.message;
-        } finally {
-          if (stamp === epoch) {
-            this.checked = data.auto_download;
-            this.disabled = busy = false;
-            refresh(true);
-          }
-        }
-      };
       async function refresh(silent = false) {
         if (
           busy ||
@@ -1004,8 +973,6 @@
         try {
           const result = await api("items");
           if (stamp !== epoch || $("confirm").open) return;
-          if (data && data.auto_download !== result.auto_download)
-            $("autoStatus").textContent = "";
           result.items = ordered(result.items);
           data = result;
           $("auth").hidden = true;

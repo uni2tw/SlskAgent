@@ -29,6 +29,7 @@ class Store:
             CREATE TABLE IF NOT EXISTS completed_downloads (
                 track_id TEXT PRIMARY KEY, download_id TEXT UNIQUE NOT NULL, payload TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS cleared_tracks (track_id TEXT PRIMARY KEY);
             CREATE TABLE IF NOT EXISTS download_jobs (
                 seq INTEGER PRIMARY KEY, track_id TEXT UNIQUE NOT NULL, payload TEXT NOT NULL
             );
@@ -81,8 +82,14 @@ class Store:
                             (transfer["track_id"], transfer["download_id"],
                              json.dumps(transfer, ensure_ascii=False)))
 
+    def cleared_tracks(self):
+        return {tid for tid, in self.db.execute("SELECT track_id FROM cleared_tracks")}
+
     def clear_transfer(self, track_id, download_id):
         with self.db:
+            # Do not resurrect a cleared download on the next startup scan.
+            self.db.execute("INSERT OR IGNORE INTO cleared_tracks SELECT sid FROM recommendations WHERE sid=?",
+                            (track_id,))
             self.db.execute("DELETE FROM download_jobs WHERE track_id=?", (track_id,))
             self.db.execute("DELETE FROM completed_downloads WHERE download_id=?", (download_id,))
 
@@ -150,6 +157,7 @@ class Store:
                     self.db.execute("DELETE FROM recommendations WHERE revision=?", (rev,))
             else:
                 raise web.HTTPBadRequest(text="清除條件不正確")
+            self.db.executemany("DELETE FROM cleared_tracks WHERE track_id=?", [(tid,) for tid in ids])
         return ids
 
     def digest(self, value):

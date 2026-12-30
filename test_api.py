@@ -9,6 +9,7 @@ class API(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.backend = AsyncMock()
         self.backend.allow_download = True
+        self.backend.download.return_value = "ok.flac"
         self.backend.search.return_value = demo_rows()
         self.s = Service(self.backend, False)
         self.http = TestClient(TestServer(make_app(self.s, "test")))
@@ -53,7 +54,14 @@ class API(unittest.IsolatedAsyncioTestCase):
         payload = dict(candidate_id=cid, reason="符合")
         other = await self.search()
         self.assertEqual((await self.post("/"+other["search_id"]+"/recommendation", payload)).status, 400)
-        self.assertEqual((await self.post("/"+data["search_id"]+"/recommendation", payload)).status, 200)
+        result = await self.post("/"+data["search_id"]+"/recommendation", payload)
+        self.assertEqual((await result.json())["download_action"], "queued")
+        await self.s.download_task
+        self.backend.download.assert_awaited_once()
+
+    async def test_console_still_requires_confirmation(self):
+        data = await self.search()
+        cid = data["candidates"][0]["candidate_id"]
         self.s.console(cid)
         self.backend.download.assert_not_called()
         self.s.console("YES")

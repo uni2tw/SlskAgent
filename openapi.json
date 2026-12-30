@@ -2,8 +2,8 @@
   "openapi": "3.0.3",
   "info": {
     "title": "SlskAgent",
-    "version": "2.1.0",
-    "description": "按 Authorize 貼上 Token 本身。歌單任務先 listPlaylists，再 getPlaylist 查缺歌及 needs_new_sources。新歌單先 createPlaylist，搜尋完成後逐曲 appendRecommendations。預設手動確認。只有擁有者能開啟自動下載，啟用後首次推薦或失敗後補新來源可能立即下載。"
+    "version": "2.2.0",
+    "description": "按 Authorize 貼上 Token 本身。歌單任務先 listPlaylists，再 getPlaylist 查缺歌及 needs_new_sources。新歌單先 createPlaylist，搜尋完成後逐曲 appendRecommendations。正式環境提交有效推薦即自動排入下載。只搜尋或比較時不要提交推薦。"
   },
   "servers": [
     {
@@ -407,7 +407,7 @@
     "/searches/{sid}/recommendation": {
       "post": {
         "operationId": "recommendAudio",
-        "description": "舊版單次搜尋推薦。需要補歌或多來源時請使用 appendRecommendations，避免重複建立曲目。每首歌提交一次推薦。多首歌請用同一 playlist，依使用者指定順序或建議播放順序填 suggested_order。能確認曲名與歌手時，依使用者指定格式填 suggested_filename，預設「曲名 - 歌手」。再次提交會取代這次搜尋的整筆推薦。",
+        "description": "舊版單次搜尋推薦。需要補歌或多來源時請使用 appendRecommendations，避免重複建立曲目。每首歌提交一次推薦。多首歌請用同一 playlist，依使用者指定順序或建議播放順序填 suggested_order。能確認曲名與歌手時，依使用者指定格式填 suggested_filename，預設「曲名 - 歌手」。再次提交會取代這次搜尋的整筆推薦。 正式模式會自動下載有效推薦。核對 added_sources、duplicate_sources 與 download_action，只有 queued、requeued 代表已排入新任務。fallback_added 表示加入現有任務的備選。",
         "responses": {
           "200": {
             "description": "Success",
@@ -442,6 +442,74 @@
                       "maxLength": 120,
                       "description": "實際檔名主體，預設「曲名 - 歌手」，保留指定版本。勿傳模板、路徑、曲號或副檔名。最多 230 UTF-8 bytes，不確定時省略。",
                       "example": "Blue Sky - Sample Band"
+                    },
+                    "download_status": {
+                      "type": "string",
+                      "enum": [
+                        "not_started",
+                        "queued",
+                        "starting",
+                        "active",
+                        "deferred",
+                        "publishing",
+                        "cancelling",
+                        "cancelled",
+                        "failed",
+                        "complete",
+                        "simulated"
+                      ],
+                      "description": "獨立於推薦狀態 status。active 包含等待對方回應。"
+                    },
+                    "needs_new_sources": {
+                      "type": "boolean",
+                      "description": "所有現有來源均嘗試失敗，需另找同版本的新來源。"
+                    },
+                    "requires_owner": {
+                      "type": "boolean",
+                      "description": "本機歸檔或中斷異常，須由擁有者處理。"
+                    },
+                    "received_bytes": {
+                      "type": "integer",
+                      "format": "int64",
+                      "minimum": 0,
+                      "description": "最近一次嘗試已接收的位元組數，切換來源後重新計算。"
+                    },
+                    "idle_seconds": {
+                      "type": "integer",
+                      "minimum": 0,
+                      "nullable": true,
+                      "description": "目前來源自開始或上次位元組變動後的秒數。排隊時也可能增加，不能單憑此值判定失敗。"
+                    },
+                    "demo": {
+                      "type": "boolean",
+                      "description": "true 表示模擬資料。"
+                    },
+                    "added_sources": {
+                      "type": "integer",
+                      "minimum": 0,
+                      "description": "本次推薦清單新加入的來源數，並非實際下載數。"
+                    },
+                    "duplicate_sources": {
+                      "type": "integer",
+                      "minimum": 0,
+                      "description": "提交中重複或已存在的來源數，包含 PUT 保留的舊來源。"
+                    },
+                    "download_action": {
+                      "type": "string",
+                      "enum": [
+                        "queued",
+                        "requeued",
+                        "fallback_added",
+                        "duplicate",
+                        "no_source",
+                        "already_used",
+                        "completed",
+                        "cancelled",
+                        "cleared",
+                        "requires_owner",
+                        "limit_reached"
+                      ],
+                      "description": "queued 首次排隊，requeued 失敗後重排，fallback_added 加入備選。其他值表示未啟動新下載。"
                     }
                   },
                   "required": [
@@ -946,7 +1014,7 @@
     "/tracks/{id}/recommendations": {
       "post": {
         "operationId": "appendRecommendations",
-        "description": "預設追加一或多個來源，可重複呼叫或混合多次搜尋。同版本、符合指定格式時，優先推薦 2–3 位不同分享者，便於使用者核准後切換排隊來源。只有一筆符合就只送一筆。按分享者與路徑去重。無結果則保留曲目。請先設定曲序與檔名，首次提交時送齊合適備選，供自動下載切換來源。 啟用自動下載時，新的分享者與檔案組合可加入進行中的任務，或讓來源耗盡的曲目重試。",
+        "description": "預設追加一或多個來源，可重複呼叫或混合多次搜尋。同版本、符合指定格式時，優先推薦 2–3 位不同分享者，便於排隊時切換來源。只有一筆符合就只送一筆。按分享者與路徑去重。無結果則保留曲目。請先設定曲序與檔名，首次提交時送齊合適備選，供自動下載切換來源。新的分享者與檔案組合可加入進行中的任務，或讓來源耗盡的曲目重試。 正式模式會自動下載有效推薦。核對 added_sources、duplicate_sources 與 download_action，只有 queued、requeued 代表已排入新任務。fallback_added 表示加入現有任務的備選。",
         "summary": "預設追加一或多個來源，可重複呼叫或混合多次搜尋",
         "responses": {
           "200": {
@@ -1027,7 +1095,7 @@
       },
       "put": {
         "operationId": "replaceRecommendations",
-        "description": "僅在使用者明確要求替換時使用。傳入完整保留清單，空陣列會移除所有來源並保留曲目。",
+        "description": "僅在使用者明確要求替換時使用。傳入完整保留清單，空陣列會移除所有來源並保留曲目。 正式模式會自動下載有效推薦。核對 added_sources、duplicate_sources 與 download_action，只有 queued、requeued 代表已排入新任務。fallback_added 表示加入現有任務的備選。",
         "summary": "僅在使用者明確要求替換時使用",
         "responses": {
           "200": {
@@ -1317,6 +1385,33 @@
           "demo": {
             "type": "boolean",
             "description": "true 表示模擬資料。"
+          },
+          "added_sources": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "本次推薦清單新加入的來源數，並非實際下載數。"
+          },
+          "duplicate_sources": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "提交中重複或已存在的來源數，包含 PUT 保留的舊來源。"
+          },
+          "download_action": {
+            "type": "string",
+            "enum": [
+              "queued",
+              "requeued",
+              "fallback_added",
+              "duplicate",
+              "no_source",
+              "already_used",
+              "completed",
+              "cancelled",
+              "cleared",
+              "requires_owner",
+              "limit_reached"
+            ],
+            "description": "queued 首次排隊，requeued 失敗後重排，fallback_added 加入備選。其他值表示未啟動新下載。"
           }
         },
         "additionalProperties": false

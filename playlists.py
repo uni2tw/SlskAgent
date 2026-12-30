@@ -221,6 +221,7 @@ class Playlists:
                 seen.add(key)
         require(len(sources) <= 20, "每首最多 20 個來源")
         sources.sort(key=lambda s: s["priority"])
+        fresh = []
         if sources != row["sources"]:
             old_keys = {(s["user"], s["file"]) for s in row["sources"]}
             fresh = [s for s in sources if (s["user"], s["file"]) not in old_keys]
@@ -232,6 +233,5 @@ class Playlists:
                 row.update(sources[0])
             with self.db:
                 write(self.db, row)
-            if fresh:
-                self.service.review.on_recommendation(row, fresh, not old_keys)
-        return self.reply(public(row, self.service.review))
+        receipt = self.service.review.receipt(row, fresh, len(entries))
+        return self.reply(dict(public(row, self.service.review), **receipt))

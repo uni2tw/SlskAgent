@@ -20,7 +20,7 @@ class ReviewTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(res.status, 400)
         res = await self.client.post(endpoint+"/recommendation", headers=self.agent, json=payload)
         payload["suggested_filename"] = "曲名_ Live - 歌手"
-        self.assertEqual(await res.json(), payload)
+        self.assertEqual((await res.json())["download_action"], "duplicate")
         pub = await (await self.client.get(endpoint, headers=self.agent)).json()
         self.assertEqual(pub["recommendation"], payload)
         fresh = (await self.listing())["items"][0]
@@ -148,7 +148,9 @@ class ReviewTests(unittest.IsolatedAsyncioTestCase):
         await self.service.task
         pub = self.service.job(sid)["public"]
         cid = pub["candidates"][i]["candidate_id"] if i is not None else None
-        r = await self.client.post("/searches/"+sid+"/recommendation", headers=self.agent,
+        # Seed a saved recommendation for tests of the owner's manual controls.
+        with patch.object(self.service.review, "on_recommendation", return_value="cleared"):
+            r = await self.client.post("/searches/"+sid+"/recommendation", headers=self.agent,
                                    json={"candidate_id": cid, "reason": "test"})
         self.assertEqual(r.status, 200)
         return (await self.listing())["items"][0]
@@ -231,7 +233,7 @@ class ReviewTests(unittest.IsolatedAsyncioTestCase):
                 await self.client.close()
             else:
                 self.assertEqual((await self.listing())["items"], [row])
-                self.assertEqual(await self.submit(row), 202)
+                self.assertEqual(await self.submit(row), 409)
                 await self.service.download_task
                 self.backend.download.assert_awaited_once()
 
