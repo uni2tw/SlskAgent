@@ -7,9 +7,9 @@ from slsk_search_py38 import SlskSearcher, SoulSeekClient, Path, save, asyncio, 
 
 
 class Tests(unittest.IsolatedAsyncioTestCase):
-    async def staged(self):
+    async def staged(self, folder=None):
         self.s.allow_download = True
-        task = asyncio.create_task(self.s.download(self.row, timeout=3))
+        task = asyncio.create_task(self.s.download(self.row, timeout=3, folder=folder))
         await asyncio.sleep(.03)
         t = self.manager.transfers[0]
         await t.state.initialize()
@@ -32,6 +32,39 @@ class Tests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(path.read_bytes(), b"abc")
         self.assertEqual(existing.read_bytes(), b"old")
         self.assertFalse(part.exists())
+
+    async def test_playlist_publish_only_after_verified_transfer(self):
+        task, t, part = await self.staged("週末")
+        final_dir = self.s.directory / "週末"
+        self.assertEqual(part.parent, self.s.directory)
+        self.assertFalse(final_dir.exists())
+        final_dir.mkdir()
+        existing = final_dir / "曲目.flac"
+        existing.write_bytes(b"old")
+        await t.state.complete()
+        path = await task
+        self.assertEqual(path, final_dir / "曲目 (1).flac")
+        self.assertEqual(path.read_bytes(), b"abc")
+        self.assertEqual(existing.read_bytes(), b"old")
+        self.assertFalse(part.exists())
+
+    async def test_playlist_publish_failure_keeps_part(self):
+        from slsk_search_py38 import StopFailed
+        task, t, part = await self.staged("週末")
+        (self.s.directory / "週末").write_bytes(b"not a folder")
+        await t.state.complete()
+        with self.assertRaises(StopFailed):
+            await task
+        self.assertEqual(part.read_bytes(), b"abc")
+
+    async def test_playlist_bad_size_does_not_create_folder(self):
+        task, t, part = await self.staged("週末")
+        part.write_bytes(b"ab")
+        await t.state.complete()
+        with self.assertRaises(IOError):
+            await task
+        self.assertFalse((self.s.directory / "週末").exists())
+        self.assertTrue(part.exists())
 
     async def test_bad_size_keeps_part(self):
         task, t, part = await self.staged()

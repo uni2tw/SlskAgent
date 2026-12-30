@@ -149,7 +149,8 @@
       }
       nav {
         display: flex;
-        gap: 22px;
+        flex-wrap: wrap;
+        gap: clamp(8px, 3vw, 22px);
         border-bottom: 1px solid #d3dde2;
         margin: 18px 0;
       }
@@ -502,7 +503,7 @@
           收到新推薦後自動下載</label>
         <div class="muted">適用所有歌單，僅限有權下載的內容。每首首次收到來源時，套用建議曲號與檔名，依速度優先嘗試同批備選。關閉網頁仍有效，重啟服務後關閉。</div>
         <div id="autoStatus" role="status" class="muted"></div>
-        <nav><button id="inbox"></button><button id="history"></button></nav>
+        <nav aria-label="下載管理"><button id="inbox"></button><button id="history"></button><button id="completed"></button></nav>
         <div id="warn" role="alert"></div>
         <div id="historyActions" hidden>
           <button id="stopAll" class="danger">全部中斷</button>
@@ -690,15 +691,23 @@
       const finished = (t) =>
         ["failed", "complete", "simulated", "cancelled"].includes(t.state);
       const stoppable = (t) => !finished(t) && t.state !== "cancelling";
+      const completed = (t) => ["complete", "simulated"].includes(t.state);
+      const tabTransfers = () => data.transfers.filter(
+        (t) => tab === "completed" ? completed(t) : !completed(t)
+      );
       function draw() {
-        const history = tab === "history",
+        const history = tab !== "inbox",
+          done = tab === "completed",
+          transfers = tabTransfers(),
           list = $("list");
         if (!$("autoDownload").disabled)
           $("autoDownload").checked = data.auto_download;
         $("filters").hidden = history;
-        $("historyActions").hidden = !history || !data.transfers.length;
-        $("stopAll").disabled = !data.transfers.some(stoppable);
-        $("clearHistory").disabled = !data.transfers.some(finished);
+        $("historyActions").hidden = !history || !transfers.length;
+        $("stopAll").hidden = done;
+        $("stopAll").disabled = !transfers.some(stoppable);
+        $("clearHistory").disabled = !transfers.some(finished);
+        $("clearHistory").textContent = done ? "清除完成紀錄" : "清除失敗／取消紀錄";
         const pl = data.playlists.find((x) => x.playlist_id === pid);
         if (pid && !pl) {
           pid = "";
@@ -727,7 +736,9 @@
             );
             return choice ? { ...r, ...choice } : r;
           });
-        const rows = history ? data.transfers.slice().reverse() : visible;
+        const rows = !history ? visible : done
+          ? transfers.slice().sort((a, b) => (b.completed_at || 0) - (a.completed_at || 0))
+          : transfers.slice().reverse();
         const open = new Set(
           Array.from(
             list.querySelectorAll("details[open]"),
@@ -744,9 +755,12 @@
         for (const id of selected)
           if (!available.some((x) => x.revision === id)) selected.delete(id);
         $("inbox").textContent = "推薦結果  " + data.items.length;
-        $("history").textContent = "下載紀錄  " + data.transfers.length;
-        for (const k of ["inbox", "history"])
+        $("history").textContent = "下載任務  " + data.transfers.filter(t => !completed(t)).length;
+        $("completed").textContent = "已完成  " + data.transfers.filter(completed).length;
+        for (const k of ["inbox", "history", "completed"]) {
           $(k).classList.toggle("selected", k === tab);
+          $(k).setAttribute("aria-pressed", String(k === tab));
+        }
         $("selectbar").hidden = $("actions").hidden =
           history || !available.length;
         $("clearAll").hidden =
@@ -759,15 +773,17 @@
           "更新於 " +
           new Date().toLocaleTimeString() +
           " · " +
-          (history ? "紀錄保留至服務重啟" : "推薦會保留至手動清除");
+          (done ? "完成紀錄會保留至手動清除" : history ? "未完成任務保留至服務重啟" : "推薦會保留至手動清除");
         list.textContent = "";
         if (!rows.length) {
           const empty = node("div", null, "empty");
           empty.append(
-            node("strong", history ? "尚無下載紀錄" : "目前沒有推薦"),
+            node("strong", done ? "尚無完成紀錄" : history ? "尚無下載任務" : "目前沒有推薦"),
             node(
               "span",
-              history
+              done
+                ? "下載成功的歌曲會自動移到這裡。"
+                : history
                 ? "確認下載後，進度會顯示在這裡。"
                 : $("missing").checked
                   ? "目前沒有缺少來源的曲目。"
@@ -780,7 +796,7 @@
           const card = node("article"),
             box = node("div", null, "content"),
             id = r.candidate_id,
-            t = tracking.get(r.track_id);
+            t = history ? r : tracking.get(r.track_id);
           if (!history && available.includes(r)) {
             const check = node("input");
             check.type = "checkbox";
@@ -802,7 +818,7 @@
           }
           const top = node("div", null, "end");
           top.append(
-            node("div", id ? r.file.split(/[\\/]/).pop() : r.query, "title"),
+            node("div", done && t.saved ? t.saved.split("/").pop() : id ? r.file.split(/[\\/]/).pop() : r.query, "title"),
             node(
               "span",
               t ? states[t.state] : id ? "待確認" : "無合適候選",
@@ -830,6 +846,8 @@
               "搜尋 " + r.query,
             ])
               meta.append(node("span", s));
+          if (done && t.completed_at)
+            meta.append(node("span", "完成於 " + new Date(t.completed_at * 1000).toLocaleString("zh-TW")));
           if (!history)
             meta.append(
               node(
@@ -915,7 +933,7 @@
             if (t.warning) box.append(node("div", t.warning, "reason"));
             if (t.error) box.append(node("div", t.error, "bad"));
             if (t.target && !t.saved)
-              box.append(node("div", "預計檔名　" + t.target));
+              box.append(node("div", "預計存入 downloads/" + (t.folder ? t.folder + "/" : "") + t.target));
             if (t.saved) box.append(node("div", "已存入 downloads/" + t.saved));
             if (history && t.state !== "cancelling") {
               const button = node(
@@ -1037,7 +1055,7 @@
         $("warn").textContent = "";
         refresh();
       };
-      for (const k of ["inbox", "history"])
+      for (const k of ["inbox", "history", "completed"])
         $(k).onclick = () => {
           tab = k;
           draw();
@@ -1097,9 +1115,9 @@
         $("confirm").showModal();
       }
       $("stopAll").onclick = () =>
-        askControl(data.transfers.filter(stoppable), "cancel");
+        askControl(tabTransfers().filter(stoppable), "cancel");
       $("clearHistory").onclick = () =>
-        askControl(data.transfers.filter(finished), "clear");
+        askControl(tabTransfers().filter(finished), "clear");
       $("clearPicked").onclick = () => askClear(picked());
       $("clearAll").onclick = () => askClear(data.items, true);
       $("go").onclick = () => {
@@ -1116,7 +1134,7 @@
           " 筆";
         $("destination").textContent = data.demo
           ? "示範模式不會寫入音檔。"
-          : "請確認你有權下載以下檔案。音檔會存到伺服器的 downloads/ 目錄。";
+          : "請確認你有權下載以下檔案。歌曲會依歌單歸檔至伺服器的 downloads/ 子資料夾；未分類的單次搜尋維持原位置。";
         $("summary").textContent = "";
         $("options").hidden = false;
         $("fallback").checked = false;
@@ -1195,7 +1213,7 @@
           li.append(
             name,
             input,
-            node("small", r.playlist || ""),
+            node("small", r.download_folder ? "資料夾　" + r.download_folder : r.playlist ? "歌單　" + r.playlist : ""),
             node("div", r.file),
             node("small", r.user + " · " + size(r.size)),
           );

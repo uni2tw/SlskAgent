@@ -1,4 +1,4 @@
-"""Local SQLite state. Search results and transfer queues stay in memory."""
+"""Local SQLite state. Search results and unfinished transfers stay in memory."""
 import hashlib
 import hmac
 import json
@@ -8,6 +8,7 @@ import time
 
 from aiohttp import web
 from playlists import legacy, migrate, write
+from download_paths import playlist_folder
 
 MAX_AGE = 30 * 86400
 
@@ -22,12 +23,49 @@ class Store:
                 id INTEGER PRIMARY KEY, sid TEXT UNIQUE NOT NULL,
                 revision TEXT UNIQUE NOT NULL, payload TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS playlist_folders (
+                pid TEXT PRIMARY KEY, folder TEXT NOT NULL, folder_key TEXT UNIQUE NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS completed_downloads (
+                track_id TEXT PRIMARY KEY, download_id TEXT UNIQUE NOT NULL, payload TEXT NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS sessions (
                 digest TEXT PRIMARY KEY, expires INTEGER NOT NULL
             );
         """)
 
         migrate(self.db)
+
+    def download_folder(self, row, root=None):
+        pid = row.get("playlist_id")
+        if not pid:
+            return ""
+        # A folder already assigned to this ID takes precedence over the name.
+        assigned = self.db.execute("SELECT folder FROM playlist_folders WHERE pid=?", (pid,)).fetchone()
+        if assigned:
+            return assigned[0]
+        # Legacy single searches without a supplied playlist were migrated into
+        # the "未分類" group; keep their previous root-directory behavior.
+        if row.get("search_id") and row.get("playlist") == "未分類":
+            return ""
+        found = self.db.execute("SELECT name FROM playlists WHERE pid=?", (pid,)).fetchone()
+        if not found:
+            raise web.HTTPConflict(text="歌單已不存在，請重新確認")
+        return playlist_folder(self.db, pid, found[0], root)
+
+    def completed(self):
+        return {tid: json.loads(payload) for tid, payload in self.db.execute(
+            "SELECT track_id,payload FROM completed_downloads ORDER BY rowid")}
+
+    def save_completed(self, transfer):
+        with self.db:
+            self.db.execute("INSERT OR REPLACE INTO completed_downloads VALUES (?,?,?)",
+                            (transfer["track_id"], transfer["download_id"],
+                             json.dumps(transfer, ensure_ascii=False)))
+
+    def clear_completed(self, download_id):
+        with self.db:
+            self.db.execute("DELETE FROM completed_downloads WHERE download_id=?", (download_id,))
 
     async def close(self, app):
         self.db.close()

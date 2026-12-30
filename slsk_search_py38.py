@@ -16,6 +16,7 @@ from pathlib import Path, PureWindowsPath
 from aioslsk.client import SoulSeekClient
 from aioslsk.naming import NamingStrategy
 from aioslsk.settings import Settings
+from download_paths import destination
 
 BASE = Path(__file__).resolve().parent
 AUDIO = (".flac", ".mp3", ".m4a", ".wav", ".ogg", ".aac", ".opus", ".alac", ".ape", ".aiff")
@@ -115,9 +116,9 @@ class LocalName(NamingStrategy):
             except OSError as exc:
                 print("無法清除暫存檔", self.part, exc, file=sys.stderr)
 
-    def publish(self):
+    def publish(self, folder=None):
         # A new file can appear during transfer. Never replace it.
-        for target in self.targets(self.part.parent):
+        for target in self.targets(folder if folder is not None else self.part.parent):
             try:
                 if os.name == "nt":
                     self.part.rename(target)
@@ -151,7 +152,7 @@ class Progress:
 
 
 class StopFailed(Exception):
-    """Do not start a fallback if the old transfer could still be running."""
+    """Do not start a fallback when cleanup or local file publication failed."""
 
 
 class SourceWaiting(Exception):
@@ -244,7 +245,7 @@ class SlskSearcher:
         return sorted(unique.values(), key=lambda x: -x["size"])
 
     async def download(self, item, *, timeout=1800, on_progress=None, track=None, stem=None,
-                       start_timeout=None):
+                       start_timeout=None, folder=None):
         """Download one audio result. on_progress is a synchronous callback."""
         if self.allow_download is not True:
             raise PermissionError("下載未開啟，請設定 allow_download=True")
@@ -253,6 +254,10 @@ class SlskSearcher:
         window = positive(start_timeout) if start_timeout is not None else None
         async with self._lock:
             self.directory.mkdir(parents=True, exist_ok=True)
+            try:
+                destination(self.directory, folder)
+            except (ValueError, OSError) as exc:
+                raise StopFailed("無法使用歌單資料夾：" + str(exc)) from exc
             manager = self.client.transfers
             t = None
             position = None
@@ -286,7 +291,12 @@ class SlskSearcher:
                             if path != rule.part:
                                 raise IOError("下載暫存路徑不符，請檢查傳輸紀錄")
                             warning = verify_size(path, item["size"], t.filesize, t.bytes_transfered)
-                            path = rule.publish()
+                            try:
+                                path = rule.publish(destination(self.directory, folder, create=True))
+                            except (OSError, ValueError) as exc:
+                                # A successfully verified partial is retained for recovery;
+                                # retrying a different peer cannot fix a local path error.
+                                raise StopFailed("無法歸檔，已保留暫存檔：" + str(exc)) from exc
                             t.local_path = str(path)
                             if on_progress:
                                 on_progress(Progress(state, t.bytes_transfered, t.filesize,

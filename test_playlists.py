@@ -39,6 +39,8 @@ class PlaylistTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(row["automatic"])
         self.assertEqual((row["track"], row["stem"], row["state"]), (1200, "Sample", "complete"))
         self.assertEqual(self.backend.download.await_count, 2)
+        self.assertEqual([c.kwargs["folder"] for c in self.backend.download.await_args_list], ["週末"] * 2)
+        self.assertEqual(row["saved"], "週末/ok.flac")
         await self.call("POST", "/review/auto-download", dict(enabled=False))
         await self.call("POST", self.tracks[2]+"/recommendations", dict(recommendations=a[:1]))
         self.assertEqual(len(await self.transfers()), 1)
@@ -77,6 +79,8 @@ class PlaylistTests(unittest.IsolatedAsyncioTestCase):
         await self.service.download_task
         self.backend.download.assert_awaited_once()
         self.assertIsNone((await self.transfers())[0]["track"])
+        self.assertIsNone(self.backend.download.await_args.kwargs["folder"])
+        self.assertEqual((await self.transfers())[0]["saved"], "ok.flac")
 
     async def batch(self, strategy="speed", second=True):
         await self.create()
@@ -103,6 +107,54 @@ class PlaylistTests(unittest.IsolatedAsyncioTestCase):
     async def control(self, action, rows, **kw):
         body = dict(action=action, ids=[r["download_id"] for r in rows])
         return await self.call("POST", "/review/downloads/control", body, **kw)
+
+    async def test_folder_history_restart_rename_and_clear(self):
+        self.backend.download.return_value = "01_A.flac"
+        await self.batch(second=False)
+        await self.service.download_task
+        first, = await self.transfers()
+        self.assertEqual((first["folder"], first["saved"], first["state"]),
+                         ("週末", "週末/01_A.flac", "complete"))
+        self.assertGreater(first["completed_at"], 0)
+        # Rename before restarting; later tracks still belong to original folder.
+        await self.call("PATCH", self.pl, dict(name="改名後"))
+        await self.client.close()
+        await self.start()
+        self.assertEqual(await self.transfers(), [first])
+        self.backend.download.return_value = "02_B.flac"
+        new = await self.search()
+        row = await self.call("POST", self.tracks[1]+"/recommendations",
+                              dict(recommendations=[new[1]]))
+        item = dict(revision=row["revision"], candidate_id=new[1]["candidate_id"])
+        await self.call("POST", "/review/downloads", dict(items=[item]), 202)
+        await self.service.download_task
+        rows = await self.transfers()
+        self.assertEqual(rows[1]["saved"], "週末/02_B.flac")
+        self.assertEqual(self.backend.download.await_args.kwargs["folder"], "週末")
+        # Clearing is independent of the underlying audio file and folder map.
+        root = self.path.parent / "downloads"
+        (root / "週末").mkdir(parents=True)
+        file = root / rows[0]["saved"]
+        file.write_bytes(b"test")
+        await self.control("clear", [rows[0]])
+        self.assertEqual(file.read_bytes(), b"test")
+        await self.client.close()
+        await self.start()
+        self.assertEqual(await self.transfers(), [rows[1]])
+        self.assertEqual(self.service.store.db.execute(
+            "SELECT folder FROM playlist_folders").fetchone()[0], "週末")
+
+    async def test_clear_playlist_does_not_remove_folder_or_history(self):
+        self.backend.download.return_value = "A.flac"
+        await self.batch(second=False)
+        await self.service.download_task
+        prior, = await self.transfers()
+        state = await self.call("GET", "/review/items")
+        await self.call("POST", "/review/clear", dict(snapshot=state["snapshot"],
+                                                     playlist_id=prior["playlist_id"]))
+        self.assertEqual(await self.transfers(), [prior])
+        self.assertEqual(self.service.store.db.execute(
+            "SELECT folder FROM playlist_folders").fetchone()[0], "週末")
 
     async def test_short_pass_and_retry(self):
         from slsk_search_py38 import SourceWaiting

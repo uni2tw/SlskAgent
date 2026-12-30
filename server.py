@@ -300,6 +300,7 @@ def make_app(service, token, owner_token=None, db_path=":memory:"):
         raise ValueError("owner.token must differ from agent.token")
     store = service.store = Store(db_path, owner_token, service.demo)
     review = service.review
+    review.transfers.update(store.completed())
     owner_handlers = (review.listing, review.configure, review.approve, review.control, review.clear, store.login, store.logout)
 
     @web.middleware

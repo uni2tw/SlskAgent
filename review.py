@@ -1,6 +1,8 @@
 """Owner-only review endpoints, kept out of the Agent tool schema."""
 import asyncio
 import secrets
+import sqlite3
+import time
 from collections import deque
 from pathlib import Path
 from aiohttp import web
@@ -77,6 +79,7 @@ class Review:
             if data["action"] == "clear":
                 if transfer["state"] not in FINISHED:
                     continue
+                self.service.store.clear_completed(transfer["download_id"])
                 del self.transfers[tid]
             elif transfer["state"] in FINISHED or transfer["state"] == "cancelling":
                 continue
@@ -101,7 +104,10 @@ class Review:
 
     async def listing(self, request):
         rows = list(self.service.store.items())
+        folders = dict(self.service.store.db.execute("SELECT pid,folder FROM playlist_folders"))
         for row in rows:
+            if row.get("playlist_id") in folders:
+                row["download_folder"] = folders[row["playlist_id"]]
             for source in row["sources"]:
                 source["track_name"] = track_name(source["file"])
             row["track_name"] = row["sources"][0]["track_name"] if row["sources"] else None
@@ -172,8 +178,15 @@ class Review:
                 target = local_name(r["file"], number, stem)
             except ValueError as exc:
                 raise web.HTTPBadRequest(text=str(exc))
-            staged[tid] = dict(r, track=number, stem=stem, target=target, approved=approved, attempts=[],
+            staged[tid] = dict(r, track_id=tid, track=number, stem=stem, target=target, approved=approved, attempts=[],
                                strategy=strategy, download_id=secrets.token_hex(12))
+        # Allocate stable folders only once all approvals have been validated.
+        # Do not create the physical folder until the completed audio is published.
+        root = getattr(self.service.client, "directory", None)
+        root = root if isinstance(root, Path) and not self.service.demo else None
+        with self.service.store.db:
+            for r in staged.values():
+                r["folder"] = self.service.store.download_folder(r, root)
         # No await between validation and enqueue. Keep the approved snapshot
         # even if a later recommendation changes or its search expires.
         for tid, r in staged.items():
@@ -248,9 +261,20 @@ class Review:
             for step in range(1, 7):
                 await asyncio.sleep(.35)
                 transfer.update(state="active", received=step * row["size"] // 6)
-            transfer.update(state="simulated")
+            transfer.update(state="simulated", speed=0)
         else:
             path = await self.service.client.download(row, on_progress=update,
                                                       track=row["track"], stem=row["stem"],
-                                                      start_timeout=START_WINDOW if quick else None)
-            transfer.update(state="complete", received=transfer["transfer_size"], saved=Path(path).name)
+                                                      start_timeout=START_WINDOW if quick else None,
+                                                      folder=row.get("folder") or None)
+            saved = "/".join(filter(None, (row.get("folder"), Path(path).name)))
+            transfer.update(state="complete", received=transfer["transfer_size"], saved=saved, speed=0)
+        transfer["completed_at"] = time.time()
+        try:
+            self.service.store.save_completed(transfer)
+        except sqlite3.Error as exc:
+            # The audio is already safely published. Never retry the file just
+            # because history persistence failed.
+            transfer["warning"] = "；".join(filter(None, (transfer.get("warning"),
+                "完成紀錄無法保存，重啟後可能消失")))
+            print("無法保存完成紀錄", exc, flush=True)
